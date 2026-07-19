@@ -24,6 +24,7 @@ build/
 # Toolchains / large deps (apktool.jar, zipalign, apksigner, debug.keystore live here)
 ndk/
 android-ndk-*/
+/tools
 /tools/
 
 # Local config (may contain your own IDs)

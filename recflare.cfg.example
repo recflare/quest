@@ -1,12 +1,32 @@
 # RecFlare Quest hook config.
 #
-# Copy to the device at:
-#   /sdcard/Android/data/net.recflare.RecFlare/files/recflare.cfg
-# (adb push recflare.cfg /sdcard/Android/data/net.recflare.RecFlare/files/recflare.cfg)
+# Copy this to `recflare.cfg` in the repo root and edit. scripts/build-hook.sh bakes it
+# into libvrsupport.so at build time, so the values ship inside the APK -- no device
+# file needed. (The same file can optionally be pushed to
+# /sdcard/Android/data/net.recflare.RecFlare/files/recflare.cfg at runtime to override.)
 #
 # Keys match the PC BepInEx plugin's names so a PC config can be reused. Anything not
-# listed here is compiled into libvrsupport.so as a default. Blank value = use default.
-# '#' starts a comment; section headers like [Photon] are ignored.
+# listed here uses the compiled-in default. Blank value = use default (except Oculus
+# App Id, where blank disables the override). '#' comments; [sections] are ignored.
+
+[App]
+
+# Android package name for the sideloaded client. Kept distinct from the store app
+# (com.AgainstGravity.RecRoom) so both can be installed side by side. Used at build
+# time for the manifest rename, and for the on-device runtime-config path.
+Package Name = net.recflare.RecFlare
+
+[Server]
+
+# RecNet name server. The client's ns.rec.net requests are rewritten to this host.
+# Accepts a bare host or a full URL (only the host is used).
+RecNet NameServer Host = ns.recflare.net
+
+# Oculus App ID to initialize the platform with (your own registered app). Leave the
+# value blank to disable the override entirely (the client keeps its built-in app id).
+# Note: this does NOT affect the OBB filename -- that is main.<versionCode>.<package>.obb,
+# driven by the package name and versionCode, not the App ID.
+Oculus App Id = 1232175103309633
 
 [Photon]
 

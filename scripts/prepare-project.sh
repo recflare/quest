@@ -10,8 +10,9 @@
 # Env:
 #   TOOLS        dir with apktool.jar        (default: <repo>/tools)
 #   PROJECT      output project dir          (default: <repo>/build/project)
+#   CONFIG       recflare.cfg                (default: <repo>/recflare.cfg)
 #   OLD_PKG      original package            (com.AgainstGravity.RecRoom)
-#   NEW_PKG      renamed package             (net.recflare.RecFlare)
+#   NEW_PKG      renamed package             (recflare.cfg "Package Name", else net.recflare.RecFlare)
 #   DEBUGGABLE   1 to set android:debuggable (default: 0)
 set -euo pipefail
 
@@ -21,7 +22,10 @@ REPO="$(cd "$HERE/.." && pwd)"
 APK="${1:?usage: prepare-project.sh <original-store.apk> [project-dir]}"
 PROJECT="${2:-${PROJECT:-$REPO/build/project}}"
 TOOLS="${TOOLS:-$REPO/tools}"
+CONFIG="${CONFIG:-$REPO/recflare.cfg}"
 OLD_PKG="${OLD_PKG:-com.AgainstGravity.RecRoom}"
+# Package Name from recflare.cfg wins; else NEW_PKG env; else the default.
+NEW_PKG="${NEW_PKG:-$(python3 "$HERE/cfg-get.py" "$CONFIG" "Package Name")}"
 NEW_PKG="${NEW_PKG:-net.recflare.RecFlare}"
 DEBUGGABLE="${DEBUGGABLE:-0}"
 

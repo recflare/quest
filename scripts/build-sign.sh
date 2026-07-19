@@ -13,6 +13,7 @@
 #   TOOLS      dir with apktool.jar, zipalign, lib/apksigner.jar, debug.keystore
 #   PROJECT    prepared project dir  (default: <repo>/build/project)
 #   OUT        output apk path       (default: <repo>/build/out.apk)
+#   CONFIG     recflare.cfg          (default: <repo>/recflare.cfg; for the OBB name)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -21,9 +22,14 @@ REPO="$(cd "$HERE/.." && pwd)"
 TOOLS="${TOOLS:-$REPO/tools}"
 PROJECT="${PROJECT:-$REPO/build/project}"
 OUT="${OUT:-$REPO/build/out.apk}"
+CONFIG="${CONFIG:-$REPO/recflare.cfg}"
 
 VC="$(awk -F': *' '/^ *versionCode:/{print $2}' "$PROJECT/apktool.yml")"
 [ -n "$VC" ] || { echo "could not read versionCode from $PROJECT/apktool.yml"; exit 1; }
+
+# Package (for the OBB filename hint): the built project's manifest is authoritative.
+PKG="$(grep -oE 'package="[^"]*"' "$PROJECT/AndroidManifest.xml" | head -1 | sed 's/.*"\(.*\)"/\1/')"
+PKG="${PKG:-net.recflare.RecFlare}"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -50,4 +56,4 @@ java -jar "$TOOLS/lib/apksigner.jar" sign \
 java -jar "$TOOLS/lib/apksigner.jar" verify --print-certs "$OUT" >/dev/null && echo "   signature OK"
 
 echo ">> built: $OUT  (versionCode $VC)"
-echo "   distribute this APK alongside the OBB: main.$VC.<package>.obb"
+echo "   distribute this APK alongside the OBB: main.$VC.$PKG.obb"

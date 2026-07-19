@@ -4,7 +4,7 @@ A native hook library that points a sideloaded **Rec Room (Meta Quest)** client 
 private RecNet server, for **game-preservation** purposes. It is the Quest counterpart
 to the PC BepInEx plugin ([`recnet-plugin`](../recnet-plugin)) — same effect, but on
 Android/IL2CPP there is no BepInEx, so everything is done with **inline hooks in one
-injected native library** (`libvrsupport.so`), the same approach the `meownet` mod uses.
+injected native library** (`libvrsupport.so`).
 
 > ⚠️ This disables client-side certificate validation and platform-auth checks. It ships
 > **no** copyrighted Rec Room assets — you supply your own extracted APK/OBB. Don't
@@ -28,7 +28,15 @@ and hooks a handful of exported `libovrplatformloader.so` symbols by `dlsym`.
 | Photon | `GPFPFDBGCEK.AMOHMPKKGHL()` → `AppSettings` | inject Photon App IDs / server (postfix, like the PC `PhotonPatches`) |
 | Request/response logging | `SendRequest` + `HTTPRequest.CallCallback()` | log every URL and its status/body (dev aid) |
 
-Runtime config (no rebuild): `recflare.cfg` on the device — see `recflare.cfg.example`.
+Config is **baked into the APK at build time**: copy `recflare.cfg.example` to
+`recflare.cfg` in the repo root, edit it, and `build-hook.sh` compiles those values
+(package name, name-server host, Oculus App ID, Photon App IDs / server) into
+`libvrsupport.so` via a generated `config_generated.h`. The **Package Name** (default
+`net.recflare.RecFlare`) also drives the manifest rename in `prepare-project.sh`, so the
+sideloaded client coexists with the store app. Keys you omit use the compiled-in
+defaults. The same file can optionally be pushed to
+`/sdcard/Android/data/<package>/files/recflare.cfg` to override at runtime without a
+rebuild.
 
 ## The RVAs
 
@@ -61,8 +69,9 @@ One command turns a pure store APK into a signed, distributable patched APK:
 
 ```sh
 export ANDROID_NDK=~/x/ndk/android-ndk-r27c
+cp recflare.cfg.example recflare.cfg     # then edit your server / app ids
 scripts/build.sh /path/to/RecRoom-store.apk
-# -> build/out.apk
+# -> build/out.apk  (config baked in)
 ```
 
 `build.sh` chains three steps you can also run individually:
@@ -86,15 +95,29 @@ avoids `INSTALL_FAILED_DUPLICATE_PERMISSION`.
 ## Distribute / install
 
 `build/out.apk` is the deliverable. It needs the matching **OBB** (unchanged from the
-store build) placed on the device at:
+store build) placed on the device at (`<package>` = your configured Package Name):
 
 ```
-/sdcard/Android/obb/net.recflare.RecFlare/main.<versionCode>.net.recflare.RecFlare.obb
+/sdcard/Android/obb/<package>/main.<versionCode>.<package>.obb
 ```
 
-Install the APK and OBB however you distribute (SideQuest, adb, etc.). The optional
-runtime config goes at
-`/sdcard/Android/data/net.recflare.RecFlare/files/recflare.cfg`.
+Install the APK, then push the OBB with adb:
+
+```sh
+PKG=net.recflare.RecFlare      # your Package Name
+VC=2106701                     # versionCode
+OBB=/path/to/main.2106701.com.............obb   # your source OBB
+
+adb install -r build/out.apk
+adb shell mkdir -p /sdcard/Android/obb/$PKG
+adb push "$OBB" /sdcard/Android/obb/$PKG/main.$VC.$PKG.obb
+```
+
+The **on-device filename must be `main.<versionCode>.<package>.obb`** — Unity rebuilds
+that exact path at runtime from the app's package name + versionCode, so the source
+file's own name doesn't matter, only the destination does. (SideQuest and other
+sideload tools handle this same placement for you.) The optional runtime config goes at
+`/sdcard/Android/data/<package>/files/recflare.cfg`.
 
 ## Server side
 
@@ -112,15 +135,17 @@ challenge page from your app's JSON.
 | `src/And64InlineHook.*` | vendored arm64 inline hooker (MIT, © Rprop) |
 | `scripts/build.sh` | one-shot: store APK → signed patched APK |
 | `scripts/prepare-project.sh` | apktool decode + package rename + LAUNCHER category |
-| `scripts/build-hook.sh` | compile libvrsupport.so + inject into libmain.so |
+| `scripts/build-hook.sh` | bake config + compile libvrsupport.so + inject into libmain.so |
+| `scripts/gen-config.py` | recflare.cfg → `config_generated.h` (baked at build time) |
+| `scripts/cfg-get.py` | read one recflare.cfg key (used by the shell scripts) |
 | `scripts/inject.py` | LIEF DT_NEEDED injection |
 | `scripts/build-sign.sh` | apktool rebuild → arsc fix → zipalign → apksigner → build/out.apk |
 | `scripts/patch_metadata.py`, `list_literals.py` | il2cpp v27 metadata helpers (the metadata-patch route is a **dead end** for the server redirect — kept for reference) |
-| `recflare.cfg.example` | runtime config template (PC-plugin key names) |
+| `recflare.cfg.example` | config template (PC-plugin key names); copy to `recflare.cfg`, baked in at build |
 
 ## Credits
 
-- PC ground truth: [`recnet-plugin`](../recnet-plugin) (based on CannedNet.Client).
-- Injection/hook design mirrors the `meownet` Quest mod.
+- 2023 APKs and OBBs: fusion6624 on Discord
+- PC ground truth: [`recnet-plugin`](../recnet-plugin).
 - [And64InlineHook](https://github.com/Rprop/And64InlineHook) © Rprop (MIT).
 - [Il2CppDumper](https://github.com/Perfare/Il2CppDumper), [LIEF](https://lief.re).

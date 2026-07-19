@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """
 Add libvrsupport.so as the first DT_NEEDED entry of libmain.so, so the game's own
-loader pulls our hook library in before Unity starts. Mirrors how the Frida gadget
-(and the meownet mod) get injected without root.
+loader pulls our hook library in before Unity starts (no root required).
 
 Usage: inject.py <input libmain.so> <output libmain.so>
 """

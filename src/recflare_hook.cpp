@@ -29,8 +29,8 @@ extern "C" int __android_log_print(int prio, const char *tag, const char *fmt, .
 
 // ---------------------------------------------------------------- config ----
 
+// The official name-server host we redirect away from (never changes).
 static const char *kOfficialNameServer = "ns.rec.net";
-static const char *kReplacementHost = "ns.recflare.net";
 
 // Log every BestHTTP request URL (method + absolute URI) to logcat under RECFLARE.
 static const bool kLogAllRequests = true;
@@ -49,13 +49,50 @@ static const size_t kServerOff = 0x48;
 static const size_t kPortOff = 0x50;    // int
 static const size_t kProtocolOff = 0x60;  // int (Udp=0)
 
-// Config, seeded with the values the user supplied; overridden by the config file
-// at /sdcard/Android/data/<pkg>/files/recflare.cfg (BepInEx-style keys) if present.
-static char g_photon_realtime[64] = "8f322bdb-2b1f-4c27-a232-01436f43d14e";
-static char g_photon_voice[64]    = "6b4682e1-a1a9-4e04-b44a-6db0049a4df3";
-static char g_photon_chat[64]     = "55fae86e-0459-4f97-bf6c-39c9341da6ef";
-static char g_photon_server[128]  = "";  // empty = Photon Cloud
-static int  g_photon_port         = 0;   // 0 = Photon default
+// Config. Defaults are baked in at build time: scripts/build-hook.sh generates
+// config_generated.h from recflare.cfg and puts it on the include path, so the values
+// ship inside the APK -- no device-side file needed. Each RF_* below falls back to a
+// built-in default when the key is absent from recflare.cfg (or there's no config at
+// all). The runtime file at /sdcard/Android/data/<pkg>/files/recflare.cfg still works
+// as an optional override (see load_config).
+#if defined(__has_include)
+#  if __has_include("config_generated.h")
+#    include "config_generated.h"
+#  endif
+#endif
+
+#ifndef RF_PACKAGE
+#  define RF_PACKAGE "net.recflare.RecFlare"
+#endif
+#ifndef RF_NAMESERVER_HOST
+#  define RF_NAMESERVER_HOST "ns.recflare.net"
+#endif
+#ifndef RF_OCULUS_APPID
+#  define RF_OCULUS_APPID "1232175103309633"
+#endif
+#ifndef RF_PHOTON_REALTIME
+#  define RF_PHOTON_REALTIME "8f322bdb-2b1f-4c27-a232-01436f43d14e"
+#endif
+#ifndef RF_PHOTON_VOICE
+#  define RF_PHOTON_VOICE "6b4682e1-a1a9-4e04-b44a-6db0049a4df3"
+#endif
+#ifndef RF_PHOTON_CHAT
+#  define RF_PHOTON_CHAT "55fae86e-0459-4f97-bf6c-39c9341da6ef"
+#endif
+#ifndef RF_PHOTON_SERVER
+#  define RF_PHOTON_SERVER ""   // empty = Photon Cloud
+#endif
+#ifndef RF_PHOTON_PORT
+#  define RF_PHOTON_PORT 0      // 0 = Photon default
+#endif
+
+static char g_nameserver_host[128] = RF_NAMESERVER_HOST;  // ns.rec.net -> this
+static char g_oculus_appid[64]     = RF_OCULUS_APPID;
+static char g_photon_realtime[64]  = RF_PHOTON_REALTIME;
+static char g_photon_voice[64]     = RF_PHOTON_VOICE;
+static char g_photon_chat[64]      = RF_PHOTON_CHAT;
+static char g_photon_server[128]   = RF_PHOTON_SERVER;
+static int  g_photon_port          = RF_PHOTON_PORT;
 
 // HTTPRequest.CallCallback() fires when a request finishes (Response populated), so
 // hooking it lets us log the response status + body -- revealing whether a 403 came
@@ -96,9 +133,9 @@ static const unsigned long long kFakeUserId = 1ULL;
 // Oculus.Platform.PlatformSettings app id. Rec Room's original app id lives in the
 // serialized ScriptableObject (in the OBB). We swap it for our own registered Oculus
 // app so real platform auth works end-to-end (entitlement + a valid access token the
-// server can validate) -- the same approach the meownet mod uses. Both the desktop
-// (get_AppID) and mobile (get_MobileAppID) getters are overridden.
-static const char *kOculusAppID = "1232175103309633";
+// server can validate). Both the desktop (get_AppID) and mobile (get_MobileAppID)
+// getters are overridden.
+// App id value is g_oculus_appid (configurable); these are the getter RVAs.
 static const uintptr_t kGetAppIDRVA = 0xA2FB10C;
 static const uintptr_t kGetMobileAppIDRVA = 0xA2FB0EC;
 
@@ -196,7 +233,7 @@ static void *hk_SendRequest(void *request) {
     if (prefix >= sizeof(newurl)) return orig_SendRequest(request);
     memcpy(newurl, url, prefix);
     newurl[prefix] = '\0';
-    strncat(newurl, kReplacementHost, sizeof(newurl) - strlen(newurl) - 1);
+    strncat(newurl, g_nameserver_host, sizeof(newurl) - strlen(newurl) - 1);
     strncat(newurl, after, sizeof(newurl) - strlen(newurl) - 1);
 
     void *new_str = il2cpp_string_new(newurl);
@@ -250,9 +287,9 @@ static void *hk_get_AppID(void *method) {
     static int logged = 0;
     if (logged < 4) {
         logged++;
-        LOGI("get_AppID -> %s", kOculusAppID);
+        LOGI("get_AppID -> %s", g_oculus_appid);
     }
-    return il2cpp_string_new(kOculusAppID);
+    return il2cpp_string_new(g_oculus_appid);
 }
 
 // OculusPlatformManager.<>c.<LoadUser>b__60_9(this, HTTPResponse response, MethodInfo*)
@@ -410,8 +447,9 @@ static void str_trim(char *s) {
 // BepInEx-style "Key = Value" (so the PC config's keys work verbatim); '#' comments
 // and section headers are ignored. Missing file -> compiled-in defaults are used.
 static void load_config() {
-    const char *path =
-        "/sdcard/Android/data/net.recflare.RecFlare/files/recflare.cfg";
+    char path[256];
+    snprintf(path, sizeof(path),
+             "/sdcard/Android/data/%s/files/recflare.cfg", RF_PACKAGE);
     FILE *f = fopen(path, "r");
     if (!f) {
         LOGI("no config at %s -- using built-in defaults", path);
@@ -427,7 +465,20 @@ static void load_config() {
         char *key = line, *val = eq + 1;
         str_trim(key);
         str_trim(val);
-        if (!strcasecmp(key, "App Id Realtime") && *val)
+        if (!strcasecmp(key, "RecNet NameServer Host") && *val) {
+            // Accept a bare host or a full URL; the hook rewrites just the host.
+            const char *scheme = strstr(val, "://");
+            char *host = scheme ? (char *)scheme + 3 : val;
+            char *slash = strchr(host, '/');
+            if (slash) *slash = '\0';
+            strncpy(g_nameserver_host, host, sizeof(g_nameserver_host) - 1);
+        }
+        else if (!strcasecmp(key, "Oculus App Id")) {
+            // Empty value is meaningful: it disables the app-id override.
+            g_oculus_appid[0] = '\0';
+            strncpy(g_oculus_appid, val, sizeof(g_oculus_appid) - 1);
+        }
+        else if (!strcasecmp(key, "App Id Realtime") && *val)
             strncpy(g_photon_realtime, val, sizeof(g_photon_realtime) - 1);
         else if (!strcasecmp(key, "App Id Voice") && *val)
             strncpy(g_photon_voice, val, sizeof(g_photon_voice) - 1);
@@ -498,8 +549,9 @@ static void *init_thread(void *) {
 
     if (!resolve_il2cpp(h)) return nullptr;
 
-    // il2cpp must know about this thread before we invoke managed code from it.
-    // (The hook itself runs on the game's thread, but attaching is cheap insurance.)
+    // Load config first so the values below (and the startup logs) reflect overrides.
+    load_config();
+
     void *target = (void *)(base + kSendRequestRVA);
     A64HookFunction(target, (void *)hk_SendRequest, (void **)&orig_SendRequest);
     if (!orig_SendRequest) {
@@ -508,15 +560,20 @@ static void *init_thread(void *) {
     }
     LOGI("hooked SendRequest @ %p (rva 0x%lx), orig=%p", target,
          (unsigned long)kSendRequestRVA, (void *)orig_SendRequest);
-    LOGI("redirect armed: %s -> %s", kOfficialNameServer, kReplacementHost);
+    LOGI("redirect armed: %s -> %s", kOfficialNameServer, g_nameserver_host);
 
-    // Oculus app id swap -- both getters return our id.
-    void *getAppId = (void *)(base + kGetAppIDRVA);
-    void *getMobileAppId = (void *)(base + kGetMobileAppIDRVA);
-    void *dummy = nullptr;
-    A64HookFunction(getAppId, (void *)hk_get_AppID, &dummy);
-    A64HookFunction(getMobileAppId, (void *)hk_get_AppID, &dummy);
-    LOGI("oculus app id override armed: %s", kOculusAppID);
+    // Oculus app id swap -- both getters return our id. Skipped when the config
+    // clears the id, so the client keeps its own.
+    if (g_oculus_appid[0]) {
+        void *getAppId = (void *)(base + kGetAppIDRVA);
+        void *getMobileAppId = (void *)(base + kGetMobileAppIDRVA);
+        void *dummy = nullptr;
+        A64HookFunction(getAppId, (void *)hk_get_AppID, &dummy);
+        A64HookFunction(getMobileAppId, (void *)hk_get_AppID, &dummy);
+        LOGI("oculus app id override armed: %s", g_oculus_appid);
+    } else {
+        LOGI("oculus app id override disabled (empty config)");
+    }
 
     void *b609 = (void *)(base + kLoadUserB60_9RVA);
     A64HookFunction(b609, (void *)hk_b60_9, (void **)&orig_b60_9);
@@ -531,7 +588,6 @@ static void *init_thread(void *) {
     if (orig_CallCallback)
         LOGI("response logging armed @ CallCallback %p", cb);
 
-    load_config();
     void *photon = (void *)(base + kAMOHMPKKGHLRVA);
     A64HookFunction(photon, (void *)hk_AMOHMPKKGHL, (void **)&orig_AMOHMPKKGHL);
     if (orig_AMOHMPKKGHL)
