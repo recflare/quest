@@ -1,0 +1,33 @@
+# Build artifacts
+*.so
+*.apk
+*.apk.idsig
+*.o
+*.a
+
+# Signing keys — never commit
+*.keystore
+*.jks
+*.p12
+
+# Copyrighted game assets — user-supplied, never commit
+libil2cpp.so
+global-metadata.dat*
+*.obb
+recflare-pure/
+dump/
+dump2/
+
+# Toolchains / large deps
+ndk/
+android-ndk-*/
+tools/apktool.jar
+tools/apksigner.jar
+
+# Local config (may contain your own IDs)
+recflare.cfg
+
+# Scratch
+*.log
+scratchpad/
+__pycache__/
