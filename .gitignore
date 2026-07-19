@@ -18,11 +18,13 @@ recflare-pure/
 dump/
 dump2/
 
-# Toolchains / large deps
+# Build output (decoded project + signed APK — contains game assets)
+build/
+
+# Toolchains / large deps (apktool.jar, zipalign, apksigner, debug.keystore live here)
 ndk/
 android-ndk-*/
-tools/apktool.jar
-tools/apksigner.jar
+/tools/
 
 # Local config (may contain your own IDs)
 recflare.cfg

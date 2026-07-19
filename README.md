@@ -45,37 +45,56 @@ Current build: versionCode `2106701`, `libil2cpp.so` md5 `41df70b764576b20186883
 
 - **Android NDK r27c** (`ANDROID_NDK`). zig can't provide bionic libc; the real NDK is needed.
 - **python3 + [LIEF](https://lief.re)** (`pip install lief`) for the DT_NEEDED injection.
-- **apktool**, **zipalign**, **apksigner**, and a debug keystore — in a `tools/` dir (see
-  `scripts/build-sign-install.sh`). Signing must be **consistent**: the Oculus platform
-  ties tokens to your app id + package name + signing cert, so keep the same key and
-  register that package/cert with your Oculus app.
-- **A decoded apktool project** of your own Rec Room APK (`RECFLARE_PROJECT`, default
-  `~/x/recflare-pure`), package-renamed to `net.recflare.RecFlare`, plus the matching
-  **OBB**. These are **not** in this repo — they're copyrighted game assets you extract.
+- **A `tools/` dir** (git-ignored; point at it with `TOOLS`, default `<repo>/tools`)
+  containing `apktool.jar`, `zipalign`, `lib/apksigner.jar`, and `debug.keystore`
+  (alias `recflare`, pass `android`). Signing must be **consistent**: the Oculus
+  platform ties tokens to your app id + package name + signing cert, so keep the same
+  key and register that package/cert with your Oculus app. **Back this keystore up** —
+  it's deliberately not committed, and losing it breaks the Oculus registration.
+- **Your own pristine Rec Room store APK** (`com.AgainstGravity.RecRoom`, versionCode
+  `2106701`) and the matching **OBB**. These are **not** in this repo — they're
+  copyrighted game assets you extract yourself.
 
-## Build & install
+## Build
+
+One command turns a pure store APK into a signed, distributable patched APK:
 
 ```sh
-# 1. compile libvrsupport.so and inject it into the project's libmain.so
-ANDROID_NDK=~/x/ndk/android-ndk-r27c RECFLARE_PROJECT=~/x/recflare-pure \
-  scripts/build-hook.sh
-
-# 2. rebuild + sign + install the APK, and push the OBB (first time)
-scripts/build-sign-install.sh install
-scripts/build-sign-install.sh obb        # edit OBB_SRC / VC in the script first
-
-# 3. (optional) push your runtime config
-adb push recflare.cfg /sdcard/Android/data/net.recflare.RecFlare/files/recflare.cfg
+export ANDROID_NDK=~/x/ndk/android-ndk-r27c
+scripts/build.sh /path/to/RecRoom-store.apk
+# -> build/out.apk
 ```
 
-`scripts/build-sign-install.sh` re-stores `resources.arsc` uncompressed (Android 11+
-requires it stored + 4-byte aligned) and signs with an apksigner v2/v3 signature —
-both are needed or the install fails (`Failure [-124]` / `NO_CERTIFICATES`).
+`build.sh` chains three steps you can also run individually:
 
-Note on `build-hook.sh`: it injects into a *pristine* `libmain.so`. On first run it
-stashes the project's current one as `libmain.orig.so`; make sure that stash is a
-genuinely unmodified `libmain.so` (extract a fresh one from the original store APK if
-in doubt), otherwise you'll stack injections.
+```sh
+scripts/prepare-project.sh RecRoom-store.apk   # apktool decode + package rename + LAUNCHER
+scripts/build-hook.sh                          # compile libvrsupport.so + inject into libmain.so
+scripts/build-sign.sh                          # rebuild + arsc-fix + zipalign + sign -> build/out.apk
+```
+
+The intermediate project and signed APK land under `build/` (git-ignored). Because
+`prepare-project.sh` decodes fresh each time, `build-hook.sh` always injects into a
+**pristine** `libmain.so` — no stale-injection footguns.
+
+`build-sign.sh` re-stores `resources.arsc` uncompressed (Android 11+ requires it stored
++ 4-byte aligned) and signs with an apksigner v2/v3 signature — both are needed or the
+install fails (`Failure [-124]` / `NO_CERTIFICATES`). The package rename (manifest
+package + C2D permission + Firebase authority) lets it coexist with the store app and
+avoids `INSTALL_FAILED_DUPLICATE_PERMISSION`.
+
+## Distribute / install
+
+`build/out.apk` is the deliverable. It needs the matching **OBB** (unchanged from the
+store build) placed on the device at:
+
+```
+/sdcard/Android/obb/net.recflare.RecFlare/main.<versionCode>.net.recflare.RecFlare.obb
+```
+
+Install the APK and OBB however you distribute (SideQuest, adb, etc.). The optional
+runtime config goes at
+`/sdcard/Android/data/net.recflare.RecFlare/files/recflare.cfg`.
 
 ## Server side
 
@@ -91,9 +110,11 @@ challenge page from your app's JSON.
 | --- | --- |
 | `src/recflare_hook.cpp` | all the hooks + config loader |
 | `src/And64InlineHook.*` | vendored arm64 inline hooker (MIT, © Rprop) |
-| `scripts/build-hook.sh` | compile + inject |
+| `scripts/build.sh` | one-shot: store APK → signed patched APK |
+| `scripts/prepare-project.sh` | apktool decode + package rename + LAUNCHER category |
+| `scripts/build-hook.sh` | compile libvrsupport.so + inject into libmain.so |
 | `scripts/inject.py` | LIEF DT_NEEDED injection |
-| `scripts/build-sign-install.sh` | apktool rebuild → arsc fix → zipalign → apksigner → install/OBB |
+| `scripts/build-sign.sh` | apktool rebuild → arsc fix → zipalign → apksigner → build/out.apk |
 | `scripts/patch_metadata.py`, `list_literals.py` | il2cpp v27 metadata helpers (the metadata-patch route is a **dead end** for the server redirect — kept for reference) |
 | `recflare.cfg.example` | runtime config template (PC-plugin key names) |
 
