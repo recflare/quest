@@ -84,6 +84,7 @@ Assembly-CSharp names are re-randomised **every build**, so never trust a name �
 | Photon `AppSettings` factory | the only **concrete** instance, 0-param method returning `Photon.Realtime.AppSettings` (an abstract interface declaration also exists — not a target) |
 | `UnityTlsContext.VerifyCallback` | the **instance** overload, *not* the static `[MonoPInvokeCallback]` trampoline and not `Debug.CheckAndThrow` |
 | Cert pinning verifier | the static method taking `(HTTPRequest, X509Certificate, X509Chain)` returning `bool`, on the class holding a `byte[][]` of pinned hashes |
+| Image signature verify | the static `(byte[], byte[]) -> bool` on the images class (`"api/images/"`) that constructs `RSACryptoServiceProvider` + `SHA1CryptoServiceProvider` and calls `VerifyData` |
 | Cheat report | the static method taking `(<readable reason enum>, string, Nullable<int>)`, on the class with `"api/PlayerReporting/"` |
 | `SessionManager.FatalApplicationQuit` / `TryApplicationQuit` | unobfuscated |
 
@@ -146,12 +147,14 @@ Assembly-CSharp names are re-randomised **every build**, so never trust a name �
 8. **Cloudflare 403s are an edge problem, not a client bug.** An `"Attention Required!"` HTML
    body in the response log means fix it in the Cloudflare dashboard.
 
-## Known gaps
+## Anti-cheat detections
 
-- **Image signing is unpatched.** The client verifies a `sig=` parameter on image URLs and
-  reports `ImageSignature` (repeatedly, but it does *not* quit — images just fail to load).
-  The Quest verifier is the `(string url, mode) -> string` method on the images class
-  (`"api/images/"`), which calls `Convert.FromBase64String`. `../recnet-plugin`'s
-  `ImageSigningPatch.cs` solves it on PC by forcing mscorlib RSA verify true — its own comment
-  calls that a blunt instrument, so prefer hooking the game's verifier narrowly. This was
-  absent on 20230302 too, so it is a pre-existing parity gap, not an upgrade regression.
+Only two of the reason enum's values have actually been seen on a self-hosted server, and
+both are patched: `NetworkCertificateMismatch` (103, quits) and `ImageSignature` (6, doesn't
+quit — images just fail to load). The report hook stays armed precisely so a new one names
+itself rather than showing up as another silent shutdown or a missing feature.
+
+If `ImageSignature` reappears, note *which* of the caller's three report branches fired: the
+last one (after `Convert.FromBase64String` has succeeded) means the signature parsed and
+genuinely didn't verify, which the RSA-verify hook covers. An earlier branch means a
+malformed or absent `sig` parameter, and the hook has to move up into the URL parser instead.

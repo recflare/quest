@@ -22,6 +22,7 @@ at the RVAs listed below.
 | Cert-**pinning** bypass | `EKAKCHPEMEJ.KNDLCMMMHAK(HTTPRequest, X509Certificate, X509Chain)` | accept unconditionally — a separate check from the one above, see below |
 | Oculus App ID | `PlatformSettings.get_AppID` / `get_MobileAppID` | return your own registered Oculus app id |
 | Photon | `HPEENKELKDJ.MGKINLFMJLB()` → `AppSettings` | inject Photon App IDs / server (postfix, like the PC `PhotonPatches`) |
+| Image signing | `GDHOAGNFOBD.IMKOEDHDCIB(byte[], byte[])` | accept unsigned images, so a self-hosted server's images load (narrower than the PC `ImageSigningPatch`) |
 | Request/response logging | `SendRequest` + `HTTPRequest.CallCallback()` | log every URL and its status/body/exception (dev aid) |
 | Anti-cheat / quit tracing | `IBPKDJLFBHM.FNODNAHADDD`, `SessionManager.FatalApplicationQuit` / `TryApplicationQuit` | log-only: name the detection or reason behind a quit (dev aid) |
 
@@ -135,6 +136,7 @@ RVAs for `2168575`, with the `2106701` values they replaced:
 | Photon `AppSettings` factory | `0x34D6828` (`GPFPFDBGCEK.AMOHMPKKGHL`) | `0x38B6854` (`HPEENKELKDJ.MGKINLFMJLB`) |
 | Cert validation | `0x6D21564` (`LegacyTlsAuthentication.NotifyServerCertificate`) | `0x90AA350` (`UnityTlsContext.VerifyCallback`) |
 | Cert pinning | — (covered by the above) | `0x5D8C1A8` (`EKAKCHPEMEJ.KNDLCMMMHAK`) |
+| Image signing | — (not patched) | `0x6671BA0` (`GDHOAGNFOBD.IMKOEDHDCIB`) |
 | Cheat report | — | `0x6912F5C` (`IBPKDJLFBHM.FNODNAHADDD`) |
 | Quit funnels | — | `0x367D328` / `0x367D1D4` (`SessionManager.FatalApplicationQuit` / `TryApplicationQuit`) |
 

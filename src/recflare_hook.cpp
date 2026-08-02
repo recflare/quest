@@ -175,6 +175,26 @@ static const size_t kRespStatusCodeOffset = 0x18;  // int <StatusCode>k__Backing
 // so nothing reaches the quit path.
 static const uintptr_t kCertPinVerifyRVA = 0x5D8C1A8;
 
+// Image signing. Image URLs carry a signature the client verifies against a baked-in RSA
+// public key; a self-hosted server can't produce one, so verification fails, the client
+// reports ImageSignature (6), and images don't load. It does *not* quit over this -- profile
+// pictures and other images are simply missing.
+//
+// The images class (GDHOAGNFOBD, "api/images/") parses the URL and ends at
+//   IMKOEDHDCIB(byte[] data, byte[] signature) -> bool
+// which news up RSACryptoServiceProvider + SHA1CryptoServiceProvider and calls
+// RSACryptoServiceProvider.VerifyData. That is the same crypto the PC plugin's
+// ImageSigningPatch forces true, but here it is reachable at one game-specific entry point,
+// so this hook is narrower: the PC patch forces *every* mscorlib RSA verification to succeed
+// (its own comment calls that a blunt instrument), while this only affects image signatures
+// and leaves the TLS/certificate paths untouched.
+//
+// Of the three report sites in the caller, the failure seen on device is the last one -- the
+// one reached after Convert.FromBase64String has already succeeded -- i.e. the signature
+// parsed fine and genuinely did not verify, which is exactly what this returns true for.
+// Replace-only -- never call the original.
+static const uintptr_t kImageSigVerifyRVA = 0x6671BA0;
+
 // Cheat/integrity reporting -- why a sideloaded build quits on its own.
 //
 // The client shuts itself down ~0.2s after the name-server response with no exception and
@@ -454,6 +474,20 @@ static bool hk_CertPinVerify(void *request, void *cert, void *chain, void *metho
     return true;
 }
 
+// GDHOAGNFOBD.IMKOEDHDCIB(byte[] data, byte[] sig, MethodInfo*) -> bool. See
+// kImageSigVerifyRVA.
+static bool hk_ImageSigVerify(void *data, void *sig, void *method) {
+    (void)data;
+    (void)sig;
+    (void)method;
+    static int logged = 0;
+    if (logged < 3) {
+        logged++;
+        LOGI("image signature: accepting");
+    }
+    return true;
+}
+
 // IBPKDJLFBHM.MCFHHMMIEHP -- the detection reason, straight from the dump.
 static const char *cheat_reason_name(int r) {
     switch (r) {
@@ -689,6 +723,13 @@ static void *init_thread(void *) {
     A64HookFunction(pin, (void *)hk_CertPinVerify, &dummy2);
     LOGI("cert-pinning bypass armed @ %p (rva 0x%lx)", pin,
          (unsigned long)kCertPinVerifyRVA);
+
+    // Image signature verification -- replace-only, so unsigned images load.
+    void *imgsig = (void *)(base + kImageSigVerifyRVA);
+    void *dummy3 = nullptr;
+    A64HookFunction(imgsig, (void *)hk_ImageSigVerify, &dummy3);
+    LOGI("image-signing bypass armed @ %p (rva 0x%lx)", imgsig,
+         (unsigned long)kImageSigVerifyRVA);
 
     // Anti-cheat report -- names the detection that quits us. See kCheatReportRVA.
     void *rep = (void *)(base + kCheatReportRVA);
