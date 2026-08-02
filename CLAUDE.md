@@ -1,0 +1,157 @@
+# CLAUDE.md
+
+Guidance for working in this repo. `README.md` is the user-facing overview; this file is the
+stuff you only learn by getting burned. **Read this before rebasing onto a new game build.**
+
+This is the Quest half of RecFlare — a native hook library (`libvrsupport.so`) injected into a
+sideloaded Rec Room APK via a `DT_NEEDED` entry on `libmain.so`, pointing the client at a
+self-hosted RecNet server. The PC half is the sibling BepInEx plugin at `../recnet-plugin`.
+Everything lives in one file, `src/recflare_hook.cpp`.
+
+## Ground rules
+
+- **Work on `working-20230302`.** `master`'s commits past `4f0c7e7` are an abandoned line of
+  work (OpenXR swap, by-name runtime resolution). Its `recflare_hook.cpp` *looks* like a
+  finished rebase and its RVAs happen to be right, but the surrounding approach was rejected.
+  Treat it as reference-only.
+- **Do not patch Oculus platform authentication.** No entitlement bypass, no fake logged-in
+  user id or user-proof nonce, no `graph.oculus.com/me` stub. Real Meta auth is used. The only
+  Oculus-side hook that stays is the `get_AppID` / `get_MobileAppID` override, which is
+  *configuration* — it points the client at the operator's own registered app.
+- **Il2CppDumper output goes in `~/x/`, never `/tmp`.** A dump is ~650 MB and filling tmpfs
+  silently wedges the shell.
+- **The metadata-patch route is a dead end** for the server redirect. `patch_metadata.py` /
+  `list_literals.py` are kept for reference only; hook, don't rewrite `global-metadata.dat`.
+
+## Build
+
+```sh
+export ANDROID_NDK=~/x/ndk/android-ndk-r27c
+scripts/build.sh <pristine-store.apk>      # -> build/out.apk, ~30s
+adb install -r build/out.apk
+```
+
+`build.sh` chains `prepare-project.sh` (apktool decode + package rename + LAUNCHER),
+`build-hook.sh` (bake `recflare.cfg` → `config_generated.h`, compile, LIEF-inject `DT_NEEDED`)
+and `build-sign.sh` (rebuild → `resources.arsc` stored uncompressed → zipalign → apksigner
+v2+v3). Because `prepare-project.sh` decodes fresh each time, injection always starts from a
+pristine `libmain.so`. Keep `tools/debug.keystore` — Oculus ties tokens to app id + package +
+signing cert, so the key must stay consistent.
+
+## Testing on device
+
+**The headset must be worn.** Off-head it sleeps within seconds and the app never gets past
+init, which looks exactly like a startup crash. Don't work around this by disabling the
+proximity sensor without asking — it's the user's device, and they generally prefer to drive
+it themselves.
+
+```sh
+adb logcat -c && adb shell am start -n net.recflare.RecFlare/com.unity3d.player.UnityPlayerActivity
+adb logcat -d -s RECFLARE
+```
+
+A healthy boot logs: every hook `armed`, then `intercepted https://ns.rec.net/ -> …`,
+`unitytls verify: forcing 0x8 -> SUCCESS`, `cert pinning: accepting chain`, `[http<-] 200`,
+and `photon appsettings: RT=… Voice=… Chat=…`. The logcat buffer holds days of history, so
+`-d` after the fact is fine — no need to keep a capture running.
+
+## Rebasing onto a new game build
+
+Targets are hardcoded `k*RVA` constants at the top of `recflare_hook.cpp`. Obfuscated
+Assembly-CSharp names are re-randomised **every build**, so never trust a name — re-resolve by
+*signature*.
+
+1. **Check `../recnet-plugin/Patches/*.cs` first.** The PC plugin is usually updated ahead of
+   this one and its comments record rename chains verbatim (e.g. `PhotonPatches.cs` carried
+   `GPFPFDBGCEK.AMOHMPKKGHL` → `LEALBOODIEE.GBNKOFMAJPA` → `HPEENKELKDJ.MGKINLFMJLB`). This
+   turns a blind search of a 100 MB `dump.cs` into one grep — and it reveals when a target has
+   been *removed* rather than renamed.
+2. **Dump:** `DOTNET_ROLL_FORWARD=Major dotnet Il2CppDumper.dll libil2cpp.so global-metadata.dat ~/x/rfdump<build>`.
+   The metadata must match the `.so` or every RVA is wrong.
+3. **Re-resolve each target** by the signature in its header comment (table below).
+4. **Verify the prologue** before building — `llvm-objdump -d --start-address=0x… libil2cpp.so`
+   (NDK's copy; there's no system `llvm-objdump`). In this ELF `Offset == VA == RVA`, so the
+   file disassembles directly. You want a real frame setup (`sub sp` / `stp x29, x30`).
+5. **Re-check field offsets** but expect them not to move — none did across 2106701 → 2168575.
+
+### How to re-find each target
+
+| Target | Signature to search for |
+| --- | --- |
+| `HTTPManager.SendRequest` | unobfuscated; BestHTTP names are stable |
+| `HTTPRequest.CallCallback` | unobfuscated |
+| `PlatformSettings.get_AppID` / `get_MobileAppID` | unobfuscated |
+| Photon `AppSettings` factory | the only **concrete** instance, 0-param method returning `Photon.Realtime.AppSettings` (an abstract interface declaration also exists — not a target) |
+| `UnityTlsContext.VerifyCallback` | the **instance** overload, *not* the static `[MonoPInvokeCallback]` trampoline and not `Debug.CheckAndThrow` |
+| Cert pinning verifier | the static method taking `(HTTPRequest, X509Certificate, X509Chain)` returning `bool`, on the class holding a `byte[][]` of pinned hashes |
+| Cheat report | the static method taking `(<readable reason enum>, string, Nullable<int>)`, on the class with `"api/PlayerReporting/"` |
+| `SessionManager.FatalApplicationQuit` / `TryApplicationQuit` | unobfuscated |
+
+## Hard-won gotchas
+
+1. **Certificates are two independent checks.** Fixing either alone looks like failure.
+   *Trust*: Unity 2020.3 validates against Mono's **bundled** CA set, not Android's system
+   store, and that bundle lacks newer roots — a Cloudflare-fronted host (ECDSA leaf → GTS WE1
+   → GTS Root R4) fails `NOT_TRUSTED` (`0x8`) even though the headset itself trusts R4.
+   *Pinning*: Rec Room separately compares the chain against baked-in SPKI hashes, which a
+   self-hosted host never matches; it reports `NetworkCertificateMismatch` and **quits**. On
+   2106701 one BouncyCastle stub covered both, so this reads as one problem in old code and
+   isn't. Both hooks are required.
+
+2. **`A64HookFunction` overwrites 20 bytes — check the target's length first.** Bound a method
+   with the next RVA in `dump.cs`. `Application.Quit()` is *8* bytes
+   (`mov w0, wzr; b Quit(int)`); hooking it corrupts the following function and kills the
+   process during startup. Tail calls help: `Quit()` `b`s to `Quit(int)`, so hooking only the
+   larger one covers both overloads *and* preserves the original caller in `x30`.
+
+3. **Diagnose a silent quit, don't guess at it.** The client shuts down through
+   `FatalApplicationQuit` → `TryApplicationQuit` → `Action.Invoke` → `Application.Quit` with
+   **no exception and no error line** — graceful Photon disconnect, then it kills its own
+   process. The lever is that detections are reported through the PlayerReporting class with a
+   reason enum the obfuscator left **readable** (`Obscured`, `Time`, `Inject`, `UnknownDll`,
+   `ImageSignature`, `NetworkCertificateMismatch`, `Memory_Hash_Mismatch`,
+   `Driver_Invalid_Signature`, …). Hook that one method and the cause names itself. An early
+   guess in this session that the culprit was `CheatManager.<OnUnknownDLLDetected>b__0` was
+   wrong — the stub never even fired — and cost two build cycles.
+   **Ignore the `SpeedHackDetector` `NullReferenceException`** in logcat: it fires ~1.2 s
+   *after* the quit decision, during teardown. It is never the cause.
+
+4. **Getting a caller from inside a hook.** `A64HookFunction` redirects with `LDR`/`BR` and
+   never touches `x30`, so `__builtin_return_address(0)` is the real caller — subtract the
+   logged libil2cpp base for an RVA. Unity's `StackTraceUtility.ExtractStackTrace()` returns
+   an **empty string** in this player (managed traces are only materialised for logged
+   exceptions), so don't reach for it.
+
+5. **`scripts/xref.py` for cross-references.** `dump.cs` has RVAs but no xrefs; IL2CPP is
+   AOT-compiled, so a call is a `bl` with a PC-relative immediate and scanning `.text` gives
+   real xrefs in ~2 s.
+   ```sh
+   scripts/xref.py libil2cpp.so dump.cs 0xRVA           # who calls this
+   scripts/xref.py --calls libil2cpp.so dump.cs 0xRVA   # what this calls
+   scripts/xref.py --whois libil2cpp.so dump.cs 0xRVA   # which method contains this address
+   ```
+   `--calls` is the fast way to characterise an obfuscated method: its callees are mostly
+   unobfuscated framework names, which usually give away what it does.
+
+6. **`il2cpp_domain_get()` creates a domain, it doesn't just read one.** Calling it before
+   runtime init aborts inside `il2cpp_init`. The hook thread instead polls
+   `dlopen("libil2cpp.so", RTLD_NOLOAD)`.
+
+7. **Packaging.** `resources.arsc` must be stored uncompressed and 4-byte aligned (Android
+   11+) and the APK needs an apksigner v2/v3 signature, or install fails with `-124` /
+   `NO_CERTIFICATES`. The OBB's on-device name must be
+   `main.<versionCode>.<package>.obb` — Unity rebuilds that path at runtime, so the source
+   file's own name is irrelevant.
+
+8. **Cloudflare 403s are an edge problem, not a client bug.** An `"Attention Required!"` HTML
+   body in the response log means fix it in the Cloudflare dashboard.
+
+## Known gaps
+
+- **Image signing is unpatched.** The client verifies a `sig=` parameter on image URLs and
+  reports `ImageSignature` (repeatedly, but it does *not* quit — images just fail to load).
+  The Quest verifier is the `(string url, mode) -> string` method on the images class
+  (`"api/images/"`), which calls `Convert.FromBase64String`. `../recnet-plugin`'s
+  `ImageSigningPatch.cs` solves it on PC by forcing mscorlib RSA verify true — its own comment
+  calls that a blunt instrument, so prefer hooking the game's verifier narrowly. This was
+  absent on 20230302 too, so it is a pre-existing parity gap, not an upgrade regression.

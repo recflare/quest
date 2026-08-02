@@ -6,27 +6,97 @@ to the PC BepInEx plugin ([`recnet-plugin`](../recnet-plugin)) — same effect, 
 Android/IL2CPP there is no BepInEx, so everything is done with **inline hooks in one
 injected native library** (`libvrsupport.so`).
 
-> ⚠️ This disables client-side certificate validation and platform-auth checks. It ships
-> **no** copyrighted Rec Room assets — you supply your own extracted APK/OBB. Don't
-> redistribute game binaries.
+> ⚠️ This disables client-side certificate validation. It ships **no** copyrighted Rec Room
+> assets — you supply your own extracted APK/OBB. Don't redistribute game binaries.
 
 ## What it does
 
 All patches live in `src/recflare_hook.cpp`. A `constructor` spawns a thread that waits
 for `libil2cpp.so`, then installs inline hooks (via [And64InlineHook](https://github.com/Rprop/And64InlineHook))
-and hooks a handful of exported `libovrplatformloader.so` symbols by `dlsym`.
+at the RVAs listed below.
 
 | Patch | Target | Effect |
 | --- | --- | --- |
 | Name-server redirect | `BestHTTP.HTTPManager.SendRequest(HTTPRequest)` | rewrite host `ns.rec.net` → `ns.recflare.net` (the nameserver response supplies every other service URL) |
-| TLS pinning bypass | `LegacyTlsAuthentication.NotifyServerCertificate` | no-op, so a custom cert is accepted (else the handshake aborts `user_canceled(90)`) |
-| Entitlement bypass | `ovr_Message_IsError` (type `409688241`) | force "no error" so it stops saying "You do not have permission to play this game" |
-| Logged-in user | `ovr_GetLoggedInUserID`, `ovr_User_GetID` | force non-zero — collapses the failing `graph.oculus.com` fallbacks |
-| User proof / nonce | `ovr_Message_IsError` (type `578880643`), `ovr_Message_GetUserProof`, `ovr_UserProof_GetNonce` | feed the client a fake nonce so it builds auth params |
+| Cert-validation bypass | `Mono.Unity.UnityTlsContext.VerifyCallback` | force `UNITYTLS_X509VERIFY_SUCCESS`, so a custom cert is accepted |
+| Cert-**pinning** bypass | `EKAKCHPEMEJ.KNDLCMMMHAK(HTTPRequest, X509Certificate, X509Chain)` | accept unconditionally — a separate check from the one above, see below |
 | Oculus App ID | `PlatformSettings.get_AppID` / `get_MobileAppID` | return your own registered Oculus app id |
-| SDK-accounts stub | `OculusPlatformManager.<>c.<LoadUser>b__60_9(HTTPResponse)` | force the graph `/me` response to `{"id":…}` |
-| Photon | `GPFPFDBGCEK.AMOHMPKKGHL()` → `AppSettings` | inject Photon App IDs / server (postfix, like the PC `PhotonPatches`) |
-| Request/response logging | `SendRequest` + `HTTPRequest.CallCallback()` | log every URL and its status/body (dev aid) |
+| Photon | `HPEENKELKDJ.MGKINLFMJLB()` → `AppSettings` | inject Photon App IDs / server (postfix, like the PC `PhotonPatches`) |
+| Request/response logging | `SendRequest` + `HTTPRequest.CallCallback()` | log every URL and its status/body/exception (dev aid) |
+| Anti-cheat / quit tracing | `IBPKDJLFBHM.FNODNAHADDD`, `SessionManager.FatalApplicationQuit` / `TryApplicationQuit` | log-only: name the detection or reason behind a quit (dev aid) |
+
+Platform authentication is **not** patched: the client runs Meta's real entitlement and
+login flow against the Oculus app id you configure below. (The 20230302 build of this hook
+faked it — entitlement, logged-in user id, user-proof nonce, and the `graph.oculus.com/me`
+response. Those hooks are gone; they would corrupt genuine platform responses.)
+
+### Certificate validation
+
+Build 2106701 bundled BestHTTP's own BouncyCastle TLS stack, and the bypass stubbed
+`LegacyTlsAuthentication.NotifyServerCertificate` — the same target the PC plugin's
+`DisableTLSPinning` uses. **2168575 removed that stack entirely** (`global-metadata.dat`
+contains neither `LegacyTlsAuthentication` nor `BouncyCastle`), moving BestHTTP onto the
+platform stack — `MonoTlsStream` / `UnityTlsContext`, i.e. mbedTLS via UnityTls.
+
+The problem moved with it rather than going away. Unity 2020.3 validates against Mono's
+*bundled* CA set, not Android's system store, and that bundle lacks newer roots — so a
+Cloudflare-fronted host (ECDSA leaf → GTS WE1 → GTS Root R4) fails with
+`UNITYTLS_X509VERIFY_FLAG_NOT_TRUSTED` (`0x8`) even though the headset itself trusts R4.
+The hook therefore targets the **instance** overload of `UnityTlsContext.VerifyCallback`
+— not the static `[MonoPInvokeCallback]` trampoline, and not `Debug.CheckAndThrow` (by the
+time that runs the native handshake has already aborted).
+
+**That is only half of it.** Rec Room pins certificates *on top of* the TLS trust decision,
+and the two are independent — fixing trust alone gets you a working handshake and then a
+silent shutdown. `EKAKCHPEMEJ` holds a `byte[][]` of pinned SPKI hashes and checks every
+response (`KNDLCMMMHAK` → `FONBPFGIHGB` walks to the root → `BDBPJJCIFNE` compares →
+`MEEELJJBJIP` reports). A self-hosted host never matches the pins, so it reports
+`NetworkCertificateMismatch` and the client quits itself:
+
+```
+[anticheat] report reason=103 (NetworkCertificateMismatch)
+            msg="recflare.net | WE1 | GTS Root R4 | BPN0c6doi2CuQ7g1xYEwe0tJ..."
+```
+
+Both hooks are required and neither substitutes for the other. On 2106701 this never came
+up separately because stubbing BouncyCastle's `NotifyServerCertificate` happened to cover
+both; on 2168575 they are genuinely two checks in two places.
+
+### Diagnosing a silent quit
+
+The client shuts down through `FatalApplicationQuit` → `TryApplicationQuit` →
+`Application.Quit`, with **no exception and no error line** — a graceful Photon disconnect
+and then it kills its own process. (The `SpeedHackDetector` `NullReferenceException` that
+shows up in logcat is teardown noise a second *later*, not the cause.)
+
+What makes it tractable: detections are reported through `IBPKDJLFBHM` (the PlayerReporting
+client) with a reason enum the obfuscator left **readable** — `Obscured`, `Time`, `Inject`,
+`UnknownDll`, `ImageSignature`, `NetworkCertificateMismatch`, `Memory_Hash_Mismatch`,
+`Driver_Invalid_Signature`, and so on. The hook prints the name and message, so a quit
+identifies itself instead of having to be re-derived.
+
+To find the code behind an address, use [`scripts/xref.py`](scripts/xref.py) (below). Note
+that `A64HookFunction` redirects with `LDR`/`BR` and never touches `x30`, so
+`__builtin_return_address(0)` inside a hook is the *real* caller — subtract the logged
+module base and you have an RVA to look up. Unity's `StackTraceUtility.ExtractStackTrace()`
+is not an option; it returns an empty string in this player.
+
+### Finding callers: `scripts/xref.py`
+
+`dump.cs` lists every method's RVA but has no cross-references, and IL2CPP is AOT-compiled
+— a call is just a `bl` with a PC-relative immediate. So scanning `.text` for branches to an
+address gives real xrefs in about two seconds:
+
+```sh
+scripts/xref.py libil2cpp.so dump.cs 0x6912F5C          # who calls this?
+scripts/xref.py --calls libil2cpp.so dump.cs 0x342AB38  # what does this call?
+scripts/xref.py --whois libil2cpp.so dump.cs 0x76F787C  # which method is this address in?
+```
+
+**Check a target's length before hooking it.** `A64HookFunction` overwrites 20 bytes;
+`Application.Quit()` is *8* (`mov w0, wzr; b Quit(int)`), so hooking it corrupts the next
+function and kills the process at startup. The next method's RVA in `dump.cs` bounds the
+one you are looking at.
 
 Config is **baked into the APK at build time**: copy `recflare.cfg.example` to
 `recflare.cfg` in the repo root, edit it, and `build-hook.sh` compiles those values
@@ -42,12 +112,34 @@ rebuild.
 
 The hooks use hardcoded RVAs from an [Il2CppDumper](https://github.com/Perfare/Il2CppDumper)
 run of `libil2cpp.so` against the **matching** `global-metadata.dat` (for this build,
-the 29,773,852-byte file; a mismatched metadata yields wrong RVAs). If the game updates,
+the 29,021,860-byte file; a mismatched metadata yields wrong RVAs). If the game updates,
 re-dump and update the `k*RVA` / offset constants at the top of `recflare_hook.cpp`.
-The obfuscated names (`GPFPFDBGCEK.AMOHMPKKGHL`, `HEEMOONFCAF`, …) happen to match the
-PC build here, but verify per build.
 
-Current build: versionCode `2106701`, `libil2cpp.so` md5 `41df70b764576b20186883e7bbb86d3e`.
+Obfuscated names are re-randomised every build, so re-resolve by *signature*, not by name
+— the header comments record the rule for each (e.g. the Photon target is the only
+concrete instance, 0-parameter method returning `Photon.Realtime.AppSettings`). Check
+[`../recnet-plugin/Patches/*.cs`](../recnet-plugin) first: the PC plugin is usually
+updated ahead of this one and its comments carry the rename chains verbatim.
+
+Current build: versionCode `2168575` (`20230414`), `libil2cpp.so` md5
+`eaa5ebbfce2dc484424f049aa37cd17e`.
+
+RVAs for `2168575`, with the `2106701` values they replaced:
+
+| Target | 2106701 | 2168575 |
+| --- | --- | --- |
+| `HTTPManager.SendRequest(HTTPRequest)` | `0x6B553D8` | `0x70440E8` |
+| `HTTPRequest.CallCallback()` | `0x6B5DFA0` | `0x704C93C` |
+| `PlatformSettings.get_AppID` | `0xA2FB10C` | `0x962D660` |
+| `PlatformSettings.get_MobileAppID` | `0xA2FB0EC` | `0x962D808` |
+| Photon `AppSettings` factory | `0x34D6828` (`GPFPFDBGCEK.AMOHMPKKGHL`) | `0x38B6854` (`HPEENKELKDJ.MGKINLFMJLB`) |
+| Cert validation | `0x6D21564` (`LegacyTlsAuthentication.NotifyServerCertificate`) | `0x90AA350` (`UnityTlsContext.VerifyCallback`) |
+| Cert pinning | — (covered by the above) | `0x5D8C1A8` (`EKAKCHPEMEJ.KNDLCMMMHAK`) |
+| Cheat report | — | `0x6912F5C` (`IBPKDJLFBHM.FNODNAHADDD`) |
+| Quit funnels | — | `0x367D328` / `0x367D1D4` (`SessionManager.FatalApplicationQuit` / `TryApplicationQuit`) |
+
+Every struct field offset used by the hooks (`HTTPRequest`, `HTTPResponse`, `AppSettings`)
+is **unchanged** between the two builds.
 
 ## Prerequisites
 
@@ -60,7 +152,7 @@ Current build: versionCode `2106701`, `libil2cpp.so` md5 `41df70b764576b20186883
   key and register that package/cert with your Oculus app. **Back this keystore up** —
   it's deliberately not committed, and losing it breaks the Oculus registration.
 - **Your own pristine Rec Room store APK** (`com.AgainstGravity.RecRoom`, versionCode
-  `2106701`) and the matching **OBB**. These are **not** in this repo — they're
+  `2168575`) and the matching **OBB**. These are **not** in this repo — they're
   copyrighted game assets you extract yourself.
 
 ## Build
@@ -105,8 +197,8 @@ Install the APK, then push the OBB with adb:
 
 ```sh
 PKG=net.recflare.RecFlare      # your Package Name
-VC=2106701                     # versionCode
-OBB=/path/to/main.2106701.com.............obb   # your source OBB
+VC=2168575                     # versionCode
+OBB=/path/to/main.2168575.com.............obb   # your source OBB
 
 adb install -r build/out.apk
 adb shell mkdir -p /sdcard/Android/obb/$PKG
@@ -140,6 +232,7 @@ challenge page from your app's JSON.
 | `scripts/cfg-get.py` | read one recflare.cfg key (used by the shell scripts) |
 | `scripts/inject.py` | LIEF DT_NEEDED injection |
 | `scripts/build-sign.sh` | apktool rebuild → arsc fix → zipalign → apksigner → build/out.apk |
+| `scripts/xref.py` | static caller/callee finder over `libil2cpp.so` + `dump.cs` (see above) |
 | `scripts/patch_metadata.py`, `list_literals.py` | il2cpp v27 metadata helpers (the metadata-patch route is a **dead end** for the server redirect — kept for reference) |
 | `recflare.cfg.example` | config template (PC-plugin key names); copy to `recflare.cfg`, baked in at build |
 

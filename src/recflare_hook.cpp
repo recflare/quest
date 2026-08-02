@@ -36,9 +36,16 @@ static const char *kOfficialNameServer = "ns.rec.net";
 static const bool kLogAllRequests = true;
 
 // Photon settings, overridable at runtime from a config file (see load_config).
-// GPFPFDBGCEK.AMOHMPKKGHL() builds Photon.Realtime.AppSettings; we postfix it to
-// inject these, mirroring the PC plugin's PhotonPatches.
-static const uintptr_t kAMOHMPKKGHLRVA = 0x34D6828;
+// An obfuscated Assembly-CSharp method builds Photon.Realtime.AppSettings; we postfix
+// it to inject these, mirroring the PC plugin's PhotonPatches.
+//
+// Its name is re-obfuscated every game build, so don't trust the name alone -- re-resolve
+// by signature: it is the only *concrete* instance, 0-parameter method returning
+// Photon.Realtime.AppSettings (there is also an abstract declaration on the interface;
+// that one is not a hook target). 2168575: HPEENKELKDJ.MGKINLFMJLB, 2106701 had
+// GPFPFDBGCEK.AMOHMPKKGHL. ../recnet-plugin/Patches/PhotonPatches.cs tracks the same
+// chain and is usually updated first -- check it before searching dump.cs by hand.
+static const uintptr_t kPhotonAppSettingsRVA = 0x38B6854;
 // AppSettings field offsets (from the dump).
 static const size_t kAppIdRealtimeOff = 0x10;
 static const size_t kAppIdChatOff = 0x18;
@@ -97,60 +104,115 @@ static int  g_photon_port          = RF_PHOTON_PORT;
 // HTTPRequest.CallCallback() fires when a request finishes (Response populated), so
 // hooking it lets us log the response status + body -- revealing whether a 403 came
 // from the origin, from Cloudflare (HTML challenge), or from no network at all.
-static const uintptr_t kCallCallbackRVA = 0x6B5DFA0;
+static const uintptr_t kCallCallbackRVA = 0x704C93C;
 static const size_t kReqResponseOffset = 0x70;  // HTTPRequest.<Response>k__BackingField
 static const size_t kReqStateOffset = 0xB4;     // HTTPRequest.<State>k__BackingField (int)
+static const size_t kReqExceptionOffset = 0x80; // HTTPRequest.<Exception>k__BackingField
 
 // RVA of BestHTTP.HTTPManager.SendRequest(HTTPRequest), from Il2CppDumper run
-// against libil2cpp.so + the 29,773,852-byte global-metadata.dat.
-static const uintptr_t kSendRequestRVA = 0x6B553D8;
+// against libil2cpp.so + the 29,021,860-byte global-metadata.dat.
+static const uintptr_t kSendRequestRVA = 0x70440E8;
 
 // HTTPRequest.<Uri>k__BackingField
 static const size_t kUriFieldOffset = 0x10;
 
-// LegacyTlsAuthentication.NotifyServerCertificate(Certificate) -- disabling this
-// (return without validating) is the PC plugin's TLS-pinning bypass, needed so the
-// client accepts a custom server's certificate instead of aborting with
-// user_canceled(90).
-static const uintptr_t kNotifyServerCertRVA = 0x6D21564;
-
-// Oculus entitlement bypass: ovr_Message_IsError / ovr_Message_GetType are exported
-// from libovrplatformloader.so (no RVA needed). When the platform reports an error
-// on the Entitlement_GetIsViewerEntitled message, we force "no error" so the client
-// stops showing "You do not have permission to play this game".
-static const int kEntitlementGetIsViewerEntitled = 409688241;
-static const int kUserGetUserProof = 578880643;
-// Fake nonce handed to the client when the real user-proof message is an error
-// (no valid session). The server accepts it for the PoC.
-static const char *kFakeNonce = "recflare-poc-nonce";
-
-// Force a logged-in Oculus user id. ovr_GetLoggedInUserID (and ovr_User_GetID) are
-// exported; when the platform has no real session they return 0, which makes the
-// client fall back to the failing graph.oculus.com paths. Returning a fixed non-zero
-// id makes the client believe a user is logged in and take the native path instead.
-static const unsigned long long kFakeUserId = 1ULL;
+// Certificate-validation bypass -- the successor to the PC plugin's DisableTLSPinning.
+//
+// 2106701 bundled BestHTTP's own BouncyCastle TLS stack, and the PC plugin stubs
+// Org.BouncyCastle.Crypto.Tls.LegacyTlsAuthentication.NotifyServerCertificate. 2168575
+// dropped that stack: global-metadata.dat contains neither "LegacyTlsAuthentication" nor
+// "BouncyCastle" (2106701's contains both), so that hook has no target any more. BestHTTP
+// now runs on the platform stack -- MonoTlsStream / UnityTlsContext, i.e. mbedTLS via
+// UnityTls.
+//
+// That moved the problem rather than removing it. Unity 2020.3 validates against Mono's
+// *bundled* CA set, not Android's system store, and the bundle lacks newer roots -- so a
+// Cloudflare-fronted host (ECDSA leaf -> GTS WE1 -> GTS Root R4) fails with
+// UNITYTLS_X509VERIFY_FLAG_NOT_TRUSTED (0x8) even though the headset itself trusts R4.
+//
+// The target is the *instance* overload
+//   UnityTlsContext.VerifyCallback(unitytls_x509list_ref chain, unitytls_errorstate* es)
+// and not the static [MonoPInvokeCallback] trampoline that forwards to it, nor
+// Debug.CheckAndThrow -- by the time CheckAndThrow runs the native handshake has already
+// aborted, so suppressing the throw would leave a dead session. Verified against the dump:
+// unitytls_x509list_ref is a single ulong and errorState is a pointer, so the native
+// signature is a plain 4-register (this, chain, errorState, MethodInfo*).
+static const uintptr_t kUnityTlsVerifyRVA = 0x90AA350;
+static const uint32_t kUnityTlsVerifySuccess = 0;  // UNITYTLS_X509VERIFY_SUCCESS
+static const uint32_t kUnityTlsErrSuccess = 0;     // UNITYTLS_SUCCESS
+static const size_t kErrorStateCodeOff = 0x4;      // unitytls_errorstate.code
 
 // Oculus.Platform.PlatformSettings app id. Rec Room's original app id lives in the
-// serialized ScriptableObject (in the OBB). We swap it for our own registered Oculus
-// app so real platform auth works end-to-end (entitlement + a valid access token the
-// server can validate). Both the desktop (get_AppID) and mobile (get_MobileAppID)
-// getters are overridden.
+// serialized ScriptableObject (in the OBB). We swap it for our own registered Oculus app
+// so that real platform authentication runs against an app the user is actually entitled
+// to -- this is configuration, not a bypass; nothing else here fakes platform auth. Both
+// the desktop (get_AppID) and mobile (get_MobileAppID) getters are overridden.
 // App id value is g_oculus_appid (configurable); these are the getter RVAs.
-static const uintptr_t kGetAppIDRVA = 0xA2FB10C;
-static const uintptr_t kGetMobileAppIDRVA = 0xA2FB0EC;
-
-// SDK-accounts login stub. The client resolves the Oculus user by GET
-// graph.oculus.com/me, deserialized into OculusPlatformManager.GraphApiMeResponse
-// { ulong id }. Without a Meta-registered package the token is invalid (190), so we
-// hook the response handler OculusPlatformManager.<>c.<LoadUser>b__60_9(HTTPResponse)
-// and rewrite the incoming response to a success carrying a fake id -- letting login
-// proceed past platform auth to RecNet auth (which the private server handles).
-static const uintptr_t kLoadUserB60_9RVA = 0x3486DC8;
-static const char *kFakeMeJson = "{\"id\":1234567890123456}";
+static const uintptr_t kGetAppIDRVA = 0x962D660;
+static const uintptr_t kGetMobileAppIDRVA = 0x962D808;
 
 // BestHTTP.HTTPResponse field offsets (from the dump).
 static const size_t kRespStatusCodeOffset = 0x18;  // int <StatusCode>k__BackingField
-static const size_t kRespDataAsTextOffset = 0x60;  // string dataAsText (cached)
+
+// Certificate PINNING -- a second, independent check on top of the TLS trust decision above.
+//
+// EKAKCHPEMEJ holds a byte[][] of pinned SPKI hashes and verifies each response against it:
+//   KNDLCMMMHAK(HTTPRequest, X509Certificate, X509Chain) -> bool   <- the verifier (hooked)
+//   FONBPFGIHGB(X509Certificate, X509Chain)                        <- walks up to the root
+//   BDBPJJCIFNE(Uri, List<string>, byte[])                         <- compares against the pins
+//   MEEELJJBJIP(reason, message)                                   <- reports the failure
+// On a miss it reports NetworkCertificateMismatch (103) with "host | issuer | root | spki",
+// and that report quits the app. Against recflare.net the device logged exactly:
+//   "recflare.net | WE1 | GTS Root R4 | BPN0c6doi2CuQ7g1xYEwe0tJnfvBYc7m3ka9a9VhGDWu..."
+//
+// This is why the UnityTls bypass alone was not enough. That one fixes *trust* -- Unity's
+// bundled CA set has no GTS Root R4, so the handshake fails before anything else. This one
+// fixes *pinning* -- even a perfectly trusted chain is rejected unless it matches Rec Room's
+// baked-in pins, which a self-hosted host never will. Both hooks are required; neither
+// substitutes for the other. It is the direct successor to the PC plugin's DisableTLSPinning.
+//
+// Replace-only: returning true without calling the original means no report is ever built,
+// so nothing reaches the quit path.
+static const uintptr_t kCertPinVerifyRVA = 0x5D8C1A8;
+
+// Cheat/integrity reporting -- why a sideloaded build quits on its own.
+//
+// The client shuts itself down ~0.2s after the name-server response with no exception and
+// no error line: a graceful Photon disconnect, then it kills its own process. (The
+// SpeedHackDetector NullReferenceException in logcat is over a second *later*, on the way
+// out -- teardown noise, not the cause.)
+//
+// scripts/xref.py traced it -- dump.cs has RVAs but no cross-references, and IL2CPP is
+// AOT-compiled, so scanning .text for branches to an address gives real xrefs. The path is
+//   IBPKDJLFBHM.FNODNAHADDD(reason, message, code)   <- the report
+//     -> SessionManager.FatalApplicationQuit(int, string)
+//       -> TryApplicationQuit(int) -> Action.Invoke -> Application.Quit(int)
+// and the device confirmed every step of it by return address.
+//
+// IBPKDJLFBHM is the PlayerReporting client ("api/PlayerReporting/", "api/playerwarnings").
+// Its reason parameter is an enum that the obfuscator left *readable*, which is what makes
+// this tractable: Obscured, Time, Inject, GiftCount, Engine, UnknownDll, ImageSignature,
+// AvatarHack, NetworkCertificate*, Autosave*, Photon_*, AppData_*, Config_*,
+// Memory_Hash_Mismatch, Driver_Invalid_Signature. Hooking the report logs which one fired
+// instead of leaving a silent quit to re-derive from scratch.
+static const uintptr_t kCheatReportRVA = 0x6912F5C;
+
+// Underneath it, the two quit funnels. FatalApplicationQuit carries a reason string that
+// never otherwise reaches logcat.
+static const uintptr_t kFatalQuitRVA = 0x367D328;   // FatalApplicationQuit(int, string)
+static const uintptr_t kTryQuitIntRVA = 0x367D1D4;  // TryApplicationQuit(int)
+
+// How the caller of a quit is identified, since it comes up every time this breaks:
+// A64HookFunction redirects with LDR/BR and never touches x30, so at hook entry
+// __builtin_return_address(0) is still the real caller's return address; subtract the module
+// base and look the RVA up with scripts/xref.py --whois. UnityEngine.StackTraceUtility
+// .ExtractStackTrace() is not an option -- it returns an empty string in this player, because
+// managed stack traces are only materialised for logged exceptions.
+//
+// Do not hook UnityEngine.Application.Quit() (0x6A79F60) to do this. It is *8 bytes* --
+// "mov w0, wzr; b Quit(int)" -- and A64HookFunction overwrites 20, which corrupts the
+// function after it and kills the process during startup. Check a target's length against
+// the next method's RVA before hooking anything small.
 
 // ------------------------------------------------------------ il2cpp api ----
 
@@ -258,27 +320,6 @@ static void *hk_SendRequest(void *request) {
     return orig_SendRequest(request);
 }
 
-// LegacyTlsAuthentication.NotifyServerCertificate(this, Certificate) -- stubbed to
-// a no-op so the client skips server-cert validation (matches the PC Harmony
-// Prefix that returns false). Signature is (instance, arg1) in il2cpp calling
-// convention; we ignore both and return.
-static void (*orig_NotifyServerCert)(void *thiz, void *cert);
-
-static void hk_NotifyServerCert(void *thiz, void *cert) {
-    // Intentionally do nothing: accept any certificate.
-    (void)thiz;
-    (void)cert;
-}
-
-// Entitlement bypass. ovr_Message_GetType(msg) tells us which platform message this
-// is; ovr_Message_IsError(msg) reports whether it failed. We let every other message
-// through untouched and only lie about the entitlement check.
-typedef bool (*ovr_Message_IsError_t)(void *message);
-typedef unsigned int (*ovr_Message_GetType_t)(void *message);
-
-static ovr_Message_IsError_t orig_ovr_IsError;
-static ovr_Message_GetType_t ovr_GetType;
-
 // PlatformSettings.get_AppID / get_MobileAppID -- static il2cpp getters. Their only
 // argument is the hidden MethodInfo*, which we ignore. Return a fresh managed string
 // of our app id each call (avoids caching a pointer the GC could move/collect).
@@ -290,81 +331,6 @@ static void *hk_get_AppID(void *method) {
         LOGI("get_AppID -> %s", g_oculus_appid);
     }
     return il2cpp_string_new(g_oculus_appid);
-}
-
-// OculusPlatformManager.<>c.<LoadUser>b__60_9(this, HTTPResponse response, MethodInfo*)
-// -- instance method; we forward all three args so the original's calling convention
-// (which may read the MethodInfo in x2) is preserved.
-static void *(*orig_b60_9)(void *thiz, void *response, void *method);
-
-static void *hk_b60_9(void *thiz, void *response, void *method) {
-    if (response) {
-        *(int *)((char *)response + kRespStatusCodeOffset) = 200;
-        void *json = il2cpp_string_new(kFakeMeJson);
-        *(void **)((char *)response + kRespDataAsTextOffset) = json;
-        static int logged = 0;
-        if (logged < 2) {
-            logged++;
-            LOGI("SDK-accounts stub: forcing graph /me response -> %s", kFakeMeJson);
-        }
-    }
-    return orig_b60_9(thiz, response, method);
-}
-
-// ovr_GetLoggedInUserID() -> ulong. Force non-zero so "GetLoggedInUser" succeeds.
-static unsigned long long (*orig_ovr_GetLoggedInUserID)();
-static unsigned long long hk_ovr_GetLoggedInUserID() {
-    unsigned long long real = orig_ovr_GetLoggedInUserID ? orig_ovr_GetLoggedInUserID() : 0;
-    if (real == 0) {
-        static int logged = 0;
-        if (logged < 2) { logged++; LOGI("ovr_GetLoggedInUserID: 0 -> %llu", kFakeUserId); }
-        return kFakeUserId;
-    }
-    return real;
-}
-
-// ovr_User_GetID(user) -> ulong. Same idea for the message-delivered user object.
-static unsigned long long (*orig_ovr_User_GetID)(void *user);
-static unsigned long long hk_ovr_User_GetID(void *user) {
-    unsigned long long real = orig_ovr_User_GetID ? orig_ovr_User_GetID(user) : 0;
-    return real == 0 ? kFakeUserId : real;
-}
-
-static bool hk_ovr_IsError(void *message) {
-    bool real = orig_ovr_IsError(message);
-    if (real && ovr_GetType) {
-        unsigned int type = ovr_GetType(message);
-        if (type == (unsigned int)kEntitlementGetIsViewerEntitled) {
-            LOGI("entitlement check: forcing IsError -> false");
-            return false;
-        }
-        if (type == (unsigned int)kUserGetUserProof) {
-            LOGI("user-proof message: forcing IsError -> false");
-            return false;
-        }
-    }
-    return real;
-}
-
-// ovr_Message_GetUserProof(msg) -> UserProof handle. On an error message the real
-// call may return null; hand back a non-null dummy so the client proceeds to read
-// the nonce (which our GetNonce hook supplies).
-static void *(*orig_ovr_Message_GetUserProof)(void *message);
-static void *hk_ovr_Message_GetUserProof(void *message) {
-    void *p = orig_ovr_Message_GetUserProof ? orig_ovr_Message_GetUserProof(message) : nullptr;
-    return p ? p : (void *)0x1;
-}
-
-// ovr_UserProof_GetNonce(proof) -> const char*. Return a fake nonce.
-static const char *(*orig_ovr_UserProof_GetNonce)(void *proof);
-static const char *hk_ovr_UserProof_GetNonce(void *proof) {
-    if (proof && proof != (void *)0x1 && orig_ovr_UserProof_GetNonce) {
-        const char *n = orig_ovr_UserProof_GetNonce(proof);
-        if (n && n[0]) return n;
-    }
-    static int logged = 0;
-    if (logged < 2) { logged++; LOGI("user-proof nonce -> %s", kFakeNonce); }
-    return kFakeNonce;
 }
 
 // Read an il2cpp object's string-returning nullary method into a utf8 buffer.
@@ -391,7 +357,18 @@ static void hk_CallCallback(void *thiz, void *method) {
         void *resp = *(void **)((char *)thiz + kReqResponseOffset);
         if (!resp) {
             // State 3=Finished, others = Error/Aborted/TimedOut/ConnectionTimedOut.
-            LOGI("[http<-] NO-RESPONSE state=%d %s", state, url);
+            // The Exception field is the only thing that says *why* -- without it a DNS
+            // failure, a refused connect and a TLS verify error all look identical here,
+            // and the TLS one is the whole reason the UnityTls hook below exists.
+            // ToString() rather than get_Message so the exception type comes along.
+            void *ex = *(void **)((char *)thiz + kReqExceptionOffset);
+            if (ex) {
+                char msg[900];
+                invoke_string_to_utf8(ex, "ToString", msg, sizeof(msg));
+                LOGI("[http<-] NO-RESPONSE state=%d %s | %s", state, url, msg);
+            } else {
+                LOGI("[http<-] NO-RESPONSE state=%d %s | (no exception)", state, url);
+            }
         } else {
             int status = *(int *)((char *)resp + kRespStatusCodeOffset);
             if (status < 200 || status >= 300) {
@@ -406,11 +383,30 @@ static void hk_CallCallback(void *thiz, void *method) {
     orig_CallCallback(thiz, method);
 }
 
-// GPFPFDBGCEK.AMOHMPKKGHL(this, MethodInfo*) -> Photon.Realtime.AppSettings. Postfix:
-// overwrite the app ids / server on the returned object (matches PC PhotonPatches).
-static void *(*orig_AMOHMPKKGHL)(void *thiz, void *method);
-static void *hk_AMOHMPKKGHL(void *thiz, void *method) {
-    void *s = orig_AMOHMPKKGHL(thiz, method);
+// UnityTlsContext.VerifyCallback(this, chain{ulong}, errorState*, MethodInfo*) ->
+// unitytls_x509verify_result. Let the original run (it walks the chain and may populate
+// errorState), then force a clean result so the native handshake proceeds regardless of
+// which CA signed the leaf. errorState->code is cleared too, since ProcessHandshake feeds
+// it into CheckAndThrow afterwards.
+static uint32_t (*orig_UnityTlsVerify)(void *thiz, uint64_t chain, void *errorState,
+                                       void *method);
+static uint32_t hk_UnityTlsVerify(void *thiz, uint64_t chain, void *errorState,
+                                  void *method) {
+    uint32_t r = orig_UnityTlsVerify(thiz, chain, errorState, method);
+    if (r != kUnityTlsVerifySuccess) {
+        static int logged = 0;
+        if (logged < 3) { logged++; LOGI("unitytls verify: forcing 0x%x -> SUCCESS", r); }
+        if (errorState)
+            *(uint32_t *)((char *)errorState + kErrorStateCodeOff) = kUnityTlsErrSuccess;
+    }
+    return kUnityTlsVerifySuccess;
+}
+
+// <obfuscated>(this, MethodInfo*) -> Photon.Realtime.AppSettings. Postfix: overwrite the
+// app ids / server on the returned object (matches PC PhotonPatches).
+static void *(*orig_PhotonAppSettings)(void *thiz, void *method);
+static void *hk_PhotonAppSettings(void *thiz, void *method) {
+    void *s = orig_PhotonAppSettings(thiz, method);
     if (s) {
         *(void **)((char *)s + kAppIdRealtimeOff) = il2cpp_string_new(g_photon_realtime);
         *(void **)((char *)s + kAppIdChatOff) = il2cpp_string_new(g_photon_chat);
@@ -431,6 +427,94 @@ static void *hk_AMOHMPKKGHL(void *thiz, void *method) {
         }
     }
     return s;
+}
+
+static uintptr_t g_il2cpp_base;
+
+static void log_call_site(const char *what, void *ret) {
+    uintptr_t a = (uintptr_t)ret;
+    if (g_il2cpp_base && a > g_il2cpp_base)
+        LOGI("[exit] %s <- libil2cpp rva 0x%lx", what, (unsigned long)(a - g_il2cpp_base));
+    else
+        LOGI("[exit] %s <- %p (outside libil2cpp)", what, ret);
+}
+
+// EKAKCHPEMEJ.KNDLCMMMHAK(HTTPRequest, X509Certificate, X509Chain, MethodInfo*) -> bool.
+// Accept unconditionally. See kCertPinVerifyRVA.
+static bool hk_CertPinVerify(void *request, void *cert, void *chain, void *method) {
+    (void)request;
+    (void)cert;
+    (void)chain;
+    (void)method;
+    static int logged = 0;
+    if (logged < 3) {
+        logged++;
+        LOGI("cert pinning: accepting chain");
+    }
+    return true;
+}
+
+// IBPKDJLFBHM.MCFHHMMIEHP -- the detection reason, straight from the dump.
+static const char *cheat_reason_name(int r) {
+    switch (r) {
+        case 0:   return "Obscured";
+        case 1:   return "Time";
+        case 2:   return "Inject";
+        case 3:   return "GiftCount";
+        case 4:   return "Engine";
+        case 5:   return "UnknownDll";
+        case 6:   return "ImageSignature";
+        case 7:   return "AvatarHack";
+        case 102: return "NetworkCertificateMissing";
+        case 103: return "NetworkCertificateMismatch";
+        case 150: return "AutosaveChecksumMismatch";
+        case 151: return "AutosaveSubRoomIdMismatch";
+        case 152: return "AutosaveChecksumException";
+        case 200: return "Photon_MissingHash";
+        case 201: return "Photon_CorruptHash";
+        case 203: return "Photon_DifferentHash";
+        case 300: return "AppData_Runtime_LengthMismatch";
+        case 301: return "AppData_Runtime_LastWriteTimeMismatch";
+        case 302: return "AppData_Runtime_FileModified";
+        case 310: return "AppData_Boot_InvalidSignature";
+        case 311: return "AppData_Boot_UnableToVerifySignatures";
+        case 320: return "Config_MissingHash";
+        case 321: return "Config_DifferentHash";
+        case 400: return "Photon_InstantiateTool";
+        case 500: return "Memory_Hash_Mismatch";
+        case 600: return "Driver_Invalid_Signature";
+        default:  return "?";
+    }
+}
+
+// IBPKDJLFBHM.FNODNAHADDD(reason, string message, Nullable<int> code, MethodInfo*).
+// Nullable<int> is 8 bytes so it rides in one register; the return is a promise we pass
+// straight through. See kCheatReportRVA.
+static void *(*orig_CheatReport)(int reason, void *msg, uint64_t code, void *method);
+static void *hk_CheatReport(int reason, void *msg, uint64_t code, void *method) {
+    char text[512];
+    il2cpp_str_to_utf8(msg, text, sizeof(text));
+    LOGI("[anticheat] report reason=%d (%s) msg=\"%s\"", reason, cheat_reason_name(reason), text);
+    log_call_site("  ...reported by", __builtin_return_address(0));
+    return orig_CheatReport(reason, msg, code, method);
+}
+
+static void (*orig_FatalQuit)(int code, void *reason, void *method);
+static void hk_FatalQuit(int code, void *reason, void *method) {
+    char msg[512];
+    il2cpp_str_to_utf8(reason, msg, sizeof(msg));
+    LOGI("[exit] FatalApplicationQuit(%d, \"%s\")", code, msg);
+    log_call_site("  ...called from", __builtin_return_address(0));
+    orig_FatalQuit(code, reason, method);
+}
+
+// TryApplicationQuit() (no args) tail-calls this one, so x30 still points at the original
+// caller either way.
+static void (*orig_TryQuitInt)(int code, void *method);
+static void hk_TryQuitInt(int code, void *method) {
+    LOGI("[exit] TryApplicationQuit(%d)", code);
+    log_call_site("  ...called from", __builtin_return_address(0));
+    orig_TryQuitInt(code, method);
 }
 
 static void str_trim(char *s) {
@@ -546,6 +630,7 @@ static void *init_thread(void *) {
         return nullptr;
     }
     LOGI("libil2cpp.so @ %p", (void *)base);
+    g_il2cpp_base = base;  // so log_call_site can report RVAs
 
     if (!resolve_il2cpp(h)) return nullptr;
 
@@ -575,84 +660,55 @@ static void *init_thread(void *) {
         LOGI("oculus app id override disabled (empty config)");
     }
 
-    void *b609 = (void *)(base + kLoadUserB60_9RVA);
-    A64HookFunction(b609, (void *)hk_b60_9, (void **)&orig_b60_9);
-    if (!orig_b60_9)
-        LOGE("A64HookFunction failed for LoadUser b__60_9 @ %p", b609);
-    else
-        LOGI("SDK-accounts login stub armed @ %p (rva 0x%lx)", b609,
-             (unsigned long)kLoadUserB60_9RVA);
-
     void *cb = (void *)(base + kCallCallbackRVA);
     A64HookFunction(cb, (void *)hk_CallCallback, (void **)&orig_CallCallback);
     if (orig_CallCallback)
         LOGI("response logging armed @ CallCallback %p", cb);
 
-    void *photon = (void *)(base + kAMOHMPKKGHLRVA);
-    A64HookFunction(photon, (void *)hk_AMOHMPKKGHL, (void **)&orig_AMOHMPKKGHL);
-    if (orig_AMOHMPKKGHL)
+    void *photon = (void *)(base + kPhotonAppSettingsRVA);
+    A64HookFunction(photon, (void *)hk_PhotonAppSettings, (void **)&orig_PhotonAppSettings);
+    if (orig_PhotonAppSettings)
         LOGI("photon appsettings hook armed @ %p (rva 0x%lx)", photon,
-             (unsigned long)kAMOHMPKKGHLRVA);
+             (unsigned long)kPhotonAppSettingsRVA);
     else
-        LOGE("A64HookFunction failed for AMOHMPKKGHL @ %p", photon);
+        LOGE("A64HookFunction failed for photon appsettings @ %p", photon);
 
-    void *tls = (void *)(base + kNotifyServerCertRVA);
-    A64HookFunction(tls, (void *)hk_NotifyServerCert, (void **)&orig_NotifyServerCert);
-    if (!orig_NotifyServerCert)
-        LOGE("A64HookFunction failed for NotifyServerCertificate @ %p", tls);
+    // Certificate-validation bypass on the UnityTLS stack (replaces the BouncyCastle
+    // NotifyServerCertificate stub, whose target 2168575 removed). See kUnityTlsVerifyRVA.
+    void *tlsv = (void *)(base + kUnityTlsVerifyRVA);
+    A64HookFunction(tlsv, (void *)hk_UnityTlsVerify, (void **)&orig_UnityTlsVerify);
+    if (orig_UnityTlsVerify)
+        LOGI("unitytls cert-validation bypass armed @ %p (rva 0x%lx)", tlsv,
+             (unsigned long)kUnityTlsVerifyRVA);
     else
-        LOGI("TLS pinning disabled @ %p (rva 0x%lx)", tls,
-             (unsigned long)kNotifyServerCertRVA);
+        LOGE("A64HookFunction failed for UnityTls VerifyCallback @ %p", tlsv);
 
-    // Entitlement bypass -- hook the exported ovr symbols once the platform loader is up.
-    void *ovr = nullptr;
-    for (int i = 0; i < 600; i++) {  // up to ~60s
-        ovr = dlopen("libovrplatformloader.so", RTLD_NOLOAD | RTLD_NOW);
-        if (ovr) break;
-        usleep(100 * 1000);
-    }
-    if (!ovr) {
-        LOGE("libovrplatformloader.so never appeared; entitlement not bypassed");
-        return nullptr;
-    }
-    ovr_GetType = (ovr_Message_GetType_t)dlsym(ovr, "ovr_Message_GetType");
-    void *isErr = dlsym(ovr, "ovr_Message_IsError");
-    if (!ovr_GetType || !isErr) {
-        LOGE("ovr symbols missing: GetType=%p IsError=%p", (void *)ovr_GetType, isErr);
-        return nullptr;
-    }
-    A64HookFunction(isErr, (void *)hk_ovr_IsError, (void **)&orig_ovr_IsError);
-    if (!orig_ovr_IsError)
-        LOGE("A64HookFunction failed for ovr_Message_IsError @ %p", isErr);
+    // Certificate pinning -- replace-only, so no mismatch report is ever built.
+    void *pin = (void *)(base + kCertPinVerifyRVA);
+    void *dummy2 = nullptr;
+    A64HookFunction(pin, (void *)hk_CertPinVerify, &dummy2);
+    LOGI("cert-pinning bypass armed @ %p (rva 0x%lx)", pin,
+         (unsigned long)kCertPinVerifyRVA);
+
+    // Anti-cheat report -- names the detection that quits us. See kCheatReportRVA.
+    void *rep = (void *)(base + kCheatReportRVA);
+    A64HookFunction(rep, (void *)hk_CheatReport, (void **)&orig_CheatReport);
+    if (orig_CheatReport)
+        LOGI("anticheat report tracing armed @ %p (rva 0x%lx)", rep,
+             (unsigned long)kCheatReportRVA);
     else
-        LOGI("entitlement bypass armed @ ovr_Message_IsError %p", isErr);
+        LOGE("A64HookFunction failed for anticheat report @ %p", rep);
 
-    void *getLoggedIn = dlsym(ovr, "ovr_GetLoggedInUserID");
-    if (getLoggedIn) {
-        A64HookFunction(getLoggedIn, (void *)hk_ovr_GetLoggedInUserID,
-                        (void **)&orig_ovr_GetLoggedInUserID);
-        LOGI("logged-in user id override armed @ %p -> %llu", getLoggedIn, kFakeUserId);
-    } else {
-        LOGE("ovr_GetLoggedInUserID not found");
-    }
-    void *getUserId = dlsym(ovr, "ovr_User_GetID");
-    if (getUserId) {
-        A64HookFunction(getUserId, (void *)hk_ovr_User_GetID, (void **)&orig_ovr_User_GetID);
-        LOGI("ovr_User_GetID override armed @ %p", getUserId);
-    }
+    // Name any *other* quit rather than leaving a silent shutdown to re-diagnose.
+    void *fq = (void *)(base + kFatalQuitRVA);
+    A64HookFunction(fq, (void *)hk_FatalQuit, (void **)&orig_FatalQuit);
+    void *tq = (void *)(base + kTryQuitIntRVA);
+    A64HookFunction(tq, (void *)hk_TryQuitInt, (void **)&orig_TryQuitInt);
+    if (orig_FatalQuit && orig_TryQuitInt)
+        LOGI("quit tracing armed (fatal=%p try=%p)", fq, tq);
+    else
+        LOGE("A64HookFunction failed for quit tracing (fatal=%p try=%p)", fq, tq);
 
-    void *msgProof = dlsym(ovr, "ovr_Message_GetUserProof");
-    if (msgProof) {
-        A64HookFunction(msgProof, (void *)hk_ovr_Message_GetUserProof,
-                        (void **)&orig_ovr_Message_GetUserProof);
-        LOGI("ovr_Message_GetUserProof override armed @ %p", msgProof);
-    }
-    void *getNonce = dlsym(ovr, "ovr_UserProof_GetNonce");
-    if (getNonce) {
-        A64HookFunction(getNonce, (void *)hk_ovr_UserProof_GetNonce,
-                        (void **)&orig_ovr_UserProof_GetNonce);
-        LOGI("ovr_UserProof_GetNonce override armed @ %p -> %s", getNonce, kFakeNonce);
-    }
     return nullptr;
 }
 
