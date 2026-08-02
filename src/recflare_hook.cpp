@@ -32,8 +32,27 @@ extern "C" int __android_log_print(int prio, const char *tag, const char *fmt, .
 // The official name-server host we redirect away from (never changes).
 static const char *kOfficialNameServer = "ns.rec.net";
 
-// Log every BestHTTP request URL (method + absolute URI) to logcat under RECFLARE.
-static const bool kLogAllRequests = true;
+// Endpoints skipped when logging: high-frequency telemetry/heartbeat traffic that drowns
+// out everything else. Same list as the PC plugin's SendRequestPatch. Set
+// "Log Noisy Endpoints = true" to include them anyway.
+static const char *kNoisyUrlParts[] = {
+    "/api/gamesight/event", "/data/heartbeat", "/identify", "/httpapi", "/data/event",
+};
+
+// Content types treated as text; anything else is rendered as a byte preview. No
+// Content-Type at all counts as text, so we err toward showing the body.
+static const char *kTextContentTypes[] = {
+    "text/", "application/json", "application/xml", "application/javascript",
+    "application/x-www-form-urlencoded", "+json", "+xml",
+};
+
+// Il2CppArray: [Il2CppObject 0x10][bounds 0x10][length 0x18][data 0x20...] on 64-bit.
+static const size_t kArrayLengthOff = 0x18;
+static const size_t kArrayDataOff = 0x20;
+
+// One logcat message truncates around 4 KB including tag and priority, so a long body is
+// emitted as several continuation lines rather than being silently cut off.
+static const size_t kLogChunk = 1500;
 
 // Photon settings, overridable at runtime from a config file (see load_config).
 // An obfuscated Assembly-CSharp method builds Photon.Realtime.AppSettings; we postfix
@@ -92,6 +111,18 @@ static const size_t kProtocolOff = 0x60;  // int (Udp=0)
 #ifndef RF_PHOTON_PORT
 #  define RF_PHOTON_PORT 0      // 0 = Photon default
 #endif
+#ifndef RF_LOG_HTTP
+#  define RF_LOG_HTTP 1         // one line per request and per response
+#endif
+#ifndef RF_DEBUG_HTTP
+#  define RF_DEBUG_HTTP 0       // + full request/response bodies ("Debug" in the cfg)
+#endif
+#ifndef RF_LOG_BODY_MAX
+#  define RF_LOG_BODY_MAX 10000
+#endif
+#ifndef RF_LOG_NOISY
+#  define RF_LOG_NOISY 0        // include telemetry/heartbeat endpoints
+#endif
 
 static char g_nameserver_host[128] = RF_NAMESERVER_HOST;  // ns.rec.net -> this
 static char g_oculus_appid[64]     = RF_OCULUS_APPID;
@@ -100,6 +131,10 @@ static char g_photon_voice[64]     = RF_PHOTON_VOICE;
 static char g_photon_chat[64]      = RF_PHOTON_CHAT;
 static char g_photon_server[128]   = RF_PHOTON_SERVER;
 static int  g_photon_port          = RF_PHOTON_PORT;
+static bool g_log_http             = RF_LOG_HTTP;
+static bool g_debug_http           = RF_DEBUG_HTTP;
+static int  g_body_max             = RF_LOG_BODY_MAX;
+static bool g_log_noisy            = RF_LOG_NOISY;
 
 // HTTPRequest.CallCallback() fires when a request finishes (Response populated), so
 // hooking it lets us log the response status + body -- revealing whether a 403 came
@@ -265,6 +300,116 @@ static void il2cpp_str_to_utf8(void *s, char *out, size_t cap) {
     out[i] = '\0';
 }
 
+// --------------------------------------------------------------- logging ----
+
+static bool url_is_noisy(const char *url) {
+    if (g_log_noisy) return false;
+    for (size_t i = 0; i < sizeof(kNoisyUrlParts) / sizeof(*kNoisyUrlParts); i++)
+        if (strcasestr(url, kNoisyUrlParts[i])) return true;
+    return false;
+}
+
+// Emit a long value across several logcat lines instead of letting it be cut off.
+static void log_chunked(const char *prefix, const char *text) {
+    size_t n = strlen(text);
+    if (n <= kLogChunk) {
+        LOGI("%s%s", prefix, text);
+        return;
+    }
+    char buf[kLogChunk + 1];
+    for (size_t off = 0, part = 1; off < n; off += kLogChunk, part++) {
+        size_t take = n - off < kLogChunk ? n - off : kLogChunk;
+        memcpy(buf, text + off, take);
+        buf[take] = '\0';
+        LOGI("%s[%zu] %s", prefix, part, buf);
+    }
+}
+
+// No Content-Type -> treat as text, so we err toward showing the body.
+static bool is_binary_content_type(const char *ct) {
+    if (!ct || !*ct) return false;
+    for (size_t i = 0; i < sizeof(kTextContentTypes) / sizeof(*kTextContentTypes); i++)
+        if (strcasestr(ct, kTextContentTypes[i])) return false;
+    return true;
+}
+
+// Content sniff, because Content-Type isn't reliably set at SendRequest time (multipart
+// bodies set it lazily and still embed raw image bytes). A NUL, or >10% control bytes in
+// the first chunk, means binary.
+static bool looks_binary(const unsigned char *d, size_t n) {
+    if (n == 0) return false;
+    size_t sample = n < 4096 ? n : 4096, nontext = 0;
+    for (size_t i = 0; i < sample; i++) {
+        unsigned char b = d[i];
+        if (b == 0) return true;
+        if (b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D) nontext++;
+    }
+    return nontext * 100 / sample > 10;
+}
+
+// Render a body into out. Text is copied as-is; binary is shown as printable characters
+// with \xNN escapes, so multipart framing and part headers stay readable. Truncated to the
+// configured maximum, with the dropped amount noted.
+static void format_body(const unsigned char *d, size_t n, const char *ct, char *out,
+                        size_t cap) {
+    if (!d || n == 0) { snprintf(out, cap, "<empty>"); return; }
+
+    size_t limit = (size_t)g_body_max;
+    if (limit > cap - 64) limit = cap - 64;
+
+    if (!is_binary_content_type(ct) && !looks_binary(d, n)) {
+        size_t take = n < limit ? n : limit;
+        memcpy(out, d, take);
+        out[take] = '\0';
+        if (take < n)
+            snprintf(out + take, cap - take, "... <truncated %zu bytes>", n - take);
+        return;
+    }
+
+    int w = snprintf(out, cap, "<binary %zu bytes> ", n);
+    size_t o = (size_t)(w < 0 ? 0 : w), i = 0;
+    for (; i < n && o + 4 < limit; i++) {
+        unsigned char b = d[i];
+        if (b == 0x09 || b == 0x0A || b == 0x0D || (b >= 0x20 && b < 0x7F))
+            out[o++] = (char)b;
+        else
+            o += (size_t)snprintf(out + o, cap - o, "\\x%02x", b);
+    }
+    out[o] = '\0';
+    if (i < n) snprintf(out + o, cap - o, "... <truncated %zu bytes>", n - i);
+}
+
+// Call a 0-arg method returning byte[] and hand back the array plus its length.
+static const unsigned char *invoke_bytes(void *obj, const char *methodName, size_t *outLen) {
+    *outLen = 0;
+    if (!obj) return nullptr;
+    void *cls = il2cpp_object_get_class(obj);
+    if (!cls) return nullptr;
+    void *m = il2cpp_class_get_method_from_name(cls, methodName, 0);
+    if (!m) return nullptr;
+    void *exc = nullptr;
+    void *arr = il2cpp_runtime_invoke(m, obj, nullptr, &exc);
+    if (!arr || exc) return nullptr;
+    *outLen = (size_t) * (uint64_t *)((char *)arr + kArrayLengthOff);
+    return (const unsigned char *)((char *)arr + kArrayDataOff);
+}
+
+// GetFirstHeaderValue(name) on a request or response.
+static void invoke_header(void *obj, const char *name, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!obj) return;
+    void *cls = il2cpp_object_get_class(obj);
+    if (!cls) return;
+    void *m = il2cpp_class_get_method_from_name(cls, "GetFirstHeaderValue", 1);
+    if (!m) return;
+    void *arg = il2cpp_string_new(name);
+    if (!arg) return;
+    void *args[1] = {arg};
+    void *exc = nullptr;
+    void *s = il2cpp_runtime_invoke(m, obj, args, &exc);
+    if (s && !exc) il2cpp_str_to_utf8(s, out, cap);
+}
+
 // ---------------------------------------------------------------- hooks -----
 
 static void *(*orig_SendRequest)(void *request);
@@ -291,12 +436,28 @@ static void *hk_SendRequest(void *request) {
 
     // Log every outbound request so we can see the full traffic (which host/endpoint
     // returns what). MethodType is HTTPRequest.<MethodType>k__BackingField at 0x18.
-    if (kLogAllRequests) {
+    if (g_log_http && !url_is_noisy(url)) {
         int method = *(unsigned char *)((char *)request + 0x18);
         static const char *methods[] = {"GET", "HEAD", "POST", "PUT", "DELETE",
                                         "PATCH", "MERGE", "OPTIONS", "CONNECT"};
         const char *mname = (method >= 0 && method < 9) ? methods[method] : "?";
         LOGI("[http] %s %s", mname, url);
+
+        if (g_debug_http) {
+            size_t blen = 0;
+            const unsigned char *body = invoke_bytes(request, "GetEntityBody", &blen);
+            if (body && blen) {
+                char ct[128];
+                invoke_header(request, "content-type", ct, sizeof(ct));
+                size_t cap = (size_t)g_body_max + 128;
+                char *text = (char *)malloc(cap);
+                if (text) {
+                    format_body(body, blen, ct, text, cap);
+                    log_chunked("[http]   body=", text);
+                    free(text);
+                }
+            }
+        }
     }
 
     // Match the host specifically ("//host/") so a path or query mentioning the
@@ -369,34 +530,53 @@ static void invoke_string_to_utf8(void *obj, const char *methodName, char *out, 
 // HTTPRequest.CallCallback(this, MethodInfo*) -- log the completed request's outcome.
 static void (*orig_CallCallback)(void *thiz, void *method);
 static void hk_CallCallback(void *thiz, void *method) {
-    if (thiz && kLogAllRequests) {
-        char url[2048];
-        invoke_string_to_utf8(*(void **)((char *)thiz + kUriFieldOffset),
-                              "get_AbsoluteUri", url, sizeof(url));
-        int state = *(int *)((char *)thiz + kReqStateOffset);
-        void *resp = *(void **)((char *)thiz + kReqResponseOffset);
-        if (!resp) {
-            // State 3=Finished, others = Error/Aborted/TimedOut/ConnectionTimedOut.
-            // The Exception field is the only thing that says *why* -- without it a DNS
-            // failure, a refused connect and a TLS verify error all look identical here,
-            // and the TLS one is the whole reason the UnityTls hook below exists.
-            // ToString() rather than get_Message so the exception type comes along.
-            void *ex = *(void **)((char *)thiz + kReqExceptionOffset);
-            if (ex) {
-                char msg[900];
-                invoke_string_to_utf8(ex, "ToString", msg, sizeof(msg));
-                LOGI("[http<-] NO-RESPONSE state=%d %s | %s", state, url, msg);
-            } else {
-                LOGI("[http<-] NO-RESPONSE state=%d %s | (no exception)", state, url);
-            }
+    if (!thiz || !g_log_http) {
+        orig_CallCallback(thiz, method);
+        return;
+    }
+
+    char url[2048];
+    invoke_string_to_utf8(*(void **)((char *)thiz + kUriFieldOffset), "get_AbsoluteUri", url,
+                          sizeof(url));
+    if (url_is_noisy(url)) {
+        orig_CallCallback(thiz, method);
+        return;
+    }
+
+    int state = *(int *)((char *)thiz + kReqStateOffset);
+    void *resp = *(void **)((char *)thiz + kReqResponseOffset);
+    if (!resp) {
+        // State 3=Finished, others = Error/Aborted/TimedOut/ConnectionTimedOut.
+        // The Exception field is the only thing that says *why* -- without it a DNS
+        // failure, a refused connect and a TLS verify error all look identical here,
+        // and the TLS one is the whole reason the UnityTls hook below exists.
+        // ToString() rather than get_Message so the exception type comes along.
+        void *ex = *(void **)((char *)thiz + kReqExceptionOffset);
+        if (ex) {
+            char msg[900];
+            invoke_string_to_utf8(ex, "ToString", msg, sizeof(msg));
+            LOGI("[http<-] NO-RESPONSE state=%d %s | %s", state, url, msg);
         } else {
-            int status = *(int *)((char *)resp + kRespStatusCodeOffset);
-            if (status < 200 || status >= 300) {
-                char body[700];
-                invoke_string_to_utf8(resp, "get_DataAsText", body, sizeof(body));
-                LOGI("[http<-] %d %s | %s", status, url, body);
-            } else {
-                LOGI("[http<-] %d %s", status, url);
+            LOGI("[http<-] NO-RESPONSE state=%d %s | (no exception)", state, url);
+        }
+    } else {
+        int status = *(int *)((char *)resp + kRespStatusCodeOffset);
+        LOGI("[http<-] %d %s", status, url);
+
+        // A non-2xx body is always worth seeing (it's how a Cloudflare challenge page is
+        // told apart from the app's own JSON); with Debug on, every body is.
+        bool wantBody = g_debug_http || status < 200 || status >= 300;
+        if (wantBody) {
+            size_t blen = 0;
+            const unsigned char *data = invoke_bytes(resp, "get_Data", &blen);
+            char ct[128];
+            invoke_header(resp, "content-type", ct, sizeof(ct));
+            size_t cap = (size_t)g_body_max + 128;
+            char *text = (char *)malloc(cap);
+            if (text) {
+                format_body(data, blen, ct, text, cap);
+                log_chunked("[http<-]   body=", text);
+                free(text);
             }
         }
     }
@@ -551,6 +731,18 @@ static void hk_TryQuitInt(int code, void *method) {
     orig_TryQuitInt(code, method);
 }
 
+// Accepts the BepInEx spellings ("true"/"false") plus 1/0, yes/no, on/off.
+static bool cfg_bool(const char *v, bool dflt) {
+    if (!v || !*v) return dflt;
+    if (!strcasecmp(v, "true") || !strcasecmp(v, "1") || !strcasecmp(v, "yes") ||
+        !strcasecmp(v, "on"))
+        return true;
+    if (!strcasecmp(v, "false") || !strcasecmp(v, "0") || !strcasecmp(v, "no") ||
+        !strcasecmp(v, "off"))
+        return false;
+    return dflt;
+}
+
 static void str_trim(char *s) {
     char *p = s;
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
@@ -606,9 +798,19 @@ static void load_config() {
             strncpy(g_photon_server, val, sizeof(g_photon_server) - 1);
         else if (!strcasecmp(key, "Photon NameServer Port"))
             g_photon_port = atoi(val);
+        else if (!strcasecmp(key, "Log HTTP"))
+            g_log_http = cfg_bool(val, g_log_http);
+        else if (!strcasecmp(key, "Debug"))
+            g_debug_http = cfg_bool(val, g_debug_http);
+        else if (!strcasecmp(key, "Log HTTP Body Max") && *val)
+            g_body_max = atoi(val);
+        else if (!strcasecmp(key, "Log Noisy Endpoints"))
+            g_log_noisy = cfg_bool(val, g_log_noisy);
     }
     fclose(f);
     LOGI("config loaded from %s", path);
+    LOGI("http logging: enabled=%d bodies=%d max=%d noisy=%d", g_log_http, g_debug_http,
+         g_body_max, g_log_noisy);
 }
 
 // ----------------------------------------------------------------- init -----

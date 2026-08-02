@@ -44,3 +44,27 @@ Photon NameServer =
 
 # Custom Photon NameServer port (0 = Photon default)
 Photon NameServer Port = 0
+
+[Advanced]
+
+# One logcat line per request and per response, under the RECFLARE tag:
+#   [http]   POST https://api.recflare.net/...
+#   [http<-] 200  https://api.recflare.net/...
+# Non-2xx response bodies are always shown, so a Cloudflare challenge page can be told
+# apart from your server's own JSON.
+Log HTTP = true
+
+# Full HTTP tracing: adds the request body and *every* response body, not just failures.
+# Bodies are rendered as text when the content type (or a content sniff) says so, and as a
+# printable preview with \xNN escapes otherwise, so multipart framing stays readable.
+# Same key and meaning as the PC plugin's [Advanced] Debug.
+# WARNING: this logs passwords and auth tokens. Be careful sharing these logs.
+Debug = false
+
+# Cap on a single logged body, in characters. The excess is noted, not silently dropped.
+Log HTTP Body Max = 10000
+
+# By default telemetry/heartbeat endpoints (gamesight, /data/heartbeat, /identify,
+# /httpapi, /data/event) are left out because they drown everything else. Set true to
+# include them.
+Log Noisy Endpoints = false

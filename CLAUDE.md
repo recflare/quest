@@ -55,6 +55,11 @@ A healthy boot logs: every hook `armed`, then `intercepted https://ns.rec.net/ -
 and `photon appsettings: RT=… Voice=… Chat=…`. The logcat buffer holds days of history, so
 `-d` after the fact is fine — no need to keep a capture running.
 
+For request/response bodies set `Debug = true` in `recflare.cfg` (see README → HTTP
+tracing). It can also be toggled without a rebuild by pushing the cfg to
+`/sdcard/Android/data/<package>/files/recflare.cfg`. Those logs contain auth tokens and
+client secrets, so don't paste them around wholesale.
+
 ## Rebasing onto a new game build
 
 Targets are hardcoded `k*RVA` constants at the top of `recflare_hook.cpp`. Obfuscated

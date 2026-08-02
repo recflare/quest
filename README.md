@@ -23,7 +23,7 @@ at the RVAs listed below.
 | Oculus App ID | `PlatformSettings.get_AppID` / `get_MobileAppID` | return your own registered Oculus app id |
 | Photon | `HPEENKELKDJ.MGKINLFMJLB()` → `AppSettings` | inject Photon App IDs / server (postfix, like the PC `PhotonPatches`) |
 | Image signing | `GDHOAGNFOBD.IMKOEDHDCIB(byte[], byte[])` | accept unsigned images, so a self-hosted server's images load (narrower than the PC `ImageSigningPatch`) |
-| Request/response logging | `SendRequest` + `HTTPRequest.CallCallback()` | log every URL and its status/body/exception (dev aid) |
+| Request/response logging | `SendRequest` + `HTTPRequest.CallCallback()` | log every URL, status, body and exception (dev aid; see **HTTP tracing**) |
 | Anti-cheat / quit tracing | `IBPKDJLFBHM.FNODNAHADDD`, `SessionManager.FatalApplicationQuit` / `TryApplicationQuit` | log-only: name the detection or reason behind a quit (dev aid) |
 
 Platform authentication is **not** patched: the client runs Meta's real entitlement and
@@ -62,6 +62,38 @@ response (`KNDLCMMMHAK` → `FONBPFGIHGB` walks to the root → `BDBPJJCIFNE` co
 Both hooks are required and neither substitutes for the other. On 2106701 this never came
 up separately because stubbing BouncyCastle's `NotifyServerCertificate` happened to cover
 both; on 2168575 they are genuinely two checks in two places.
+
+### HTTP tracing
+
+The port of the PC plugin's `SendRequestPatch` logging, with the same four `[Advanced]`
+config keys so a PC config can be reused:
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `Log HTTP` | `true` | one line per request and per response; **non-2xx bodies always shown** |
+| `Debug` | `false` | full tracing — request bodies and *every* response body |
+| `Log HTTP Body Max` | `10000` | per-body cap; the excess is noted, never silently dropped |
+| `Log Noisy Endpoints` | `false` | include telemetry/heartbeat traffic (gamesight, heartbeat, identify, httpapi, data/event) |
+
+```
+[http]   POST https://auth.recflare.net/connect/token
+[http]     body=grant_type=create_account&client_id=recroom&…
+[http<-] 400 https://auth.recflare.net/connect/token
+[http<-]   body={"error":"invalid_grant","error_description":"…"}
+```
+
+> ⚠️ `Debug = true` logs **auth tokens, client secrets and passwords**. Careful sharing.
+
+Bodies are read via `GetEntityBody()` / `get_Data()` invoked *by name*, so this survives a
+build rebase with no new RVAs. Text-vs-binary uses the content type **plus** a byte sniff,
+because `Content-Type` isn't reliably set at `SendRequest` time (multipart bodies set it
+lazily while already carrying raw image bytes); binary renders as printable characters with
+`\xNN` escapes so multipart framing stays readable. A single logcat message truncates around
+4 KB, so long bodies are emitted as numbered continuation lines (`body=[1] …`, `[2] …`)
+rather than being cut off mid-JSON.
+
+Config is baked in at build time, but the same file pushed to
+`/sdcard/Android/data/<package>/files/recflare.cfg` toggles `Debug` without a rebuild.
 
 ### Diagnosing a silent quit
 

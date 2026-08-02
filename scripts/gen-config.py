@@ -20,7 +20,13 @@ KEYS = {
     "app id chat":             ("RF_PHOTON_CHAT",     "str"),
     "photon nameserver":       ("RF_PHOTON_SERVER",   "str"),
     "photon nameserver port":  ("RF_PHOTON_PORT",     "int"),
+    "log http":                ("RF_LOG_HTTP",        "bool"),
+    "debug":                   ("RF_DEBUG_HTTP",      "bool"),
+    "log http body max":       ("RF_LOG_BODY_MAX",    "int"),
+    "log noisy endpoints":     ("RF_LOG_NOISY",       "bool"),
 }
+
+TRUE_VALUES = {"true", "1", "yes", "on"}
 
 
 def c_string(val: str) -> str:
@@ -47,6 +53,10 @@ def main():
             defines.append(f"#define {macro} {c_string(val)}")
         elif kind == "int":
             defines.append(f"#define {macro} {int(val) if val else 0}")
+        elif kind == "bool":
+            # Blank means "use the compiled-in default", so emit nothing.
+            if val:
+                defines.append(f"#define {macro} {1 if val.lower() in TRUE_VALUES else 0}")
         else:
             defines.append(f"#define {macro} {c_string(val)}")
 
