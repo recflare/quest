@@ -93,17 +93,23 @@ static const size_t kProtocolOff = 0x60;  // int (Udp=0)
 #ifndef RF_NAMESERVER_HOST
 #  define RF_NAMESERVER_HOST "ns.recflare.net"
 #endif
+// No default app id either -- it ties a build to one Meta app, and an empty value simply
+// disables the override so the client keeps its own (see the get_AppID hook).
 #ifndef RF_OCULUS_APPID
-#  define RF_OCULUS_APPID "1232175103309633"
+#  define RF_OCULUS_APPID ""
 #endif
+// No defaults for the Photon app ids -- they're per-deployment credentials, so they come
+// from recflare.cfg (which is git-ignored) or not at all. Empty means "leave the game's own
+// value alone", which points at Rec Room's dead Photon apps, so multiplayer won't work
+// until they're configured.
 #ifndef RF_PHOTON_REALTIME
-#  define RF_PHOTON_REALTIME "8f322bdb-2b1f-4c27-a232-01436f43d14e"
+#  define RF_PHOTON_REALTIME ""
 #endif
 #ifndef RF_PHOTON_VOICE
-#  define RF_PHOTON_VOICE "6b4682e1-a1a9-4e04-b44a-6db0049a4df3"
+#  define RF_PHOTON_VOICE ""
 #endif
 #ifndef RF_PHOTON_CHAT
-#  define RF_PHOTON_CHAT "55fae86e-0459-4f97-bf6c-39c9341da6ef"
+#  define RF_PHOTON_CHAT ""
 #endif
 #ifndef RF_PHOTON_SERVER
 #  define RF_PHOTON_SERVER ""   // empty = Photon Cloud
@@ -608,9 +614,13 @@ static void *(*orig_PhotonAppSettings)(void *thiz, void *method);
 static void *hk_PhotonAppSettings(void *thiz, void *method) {
     void *s = orig_PhotonAppSettings(thiz, method);
     if (s) {
-        *(void **)((char *)s + kAppIdRealtimeOff) = il2cpp_string_new(g_photon_realtime);
-        *(void **)((char *)s + kAppIdChatOff) = il2cpp_string_new(g_photon_chat);
-        *(void **)((char *)s + kAppIdVoiceOff) = il2cpp_string_new(g_photon_voice);
+        // An unset id leaves the game's own value in place rather than blanking it.
+        if (g_photon_realtime[0])
+            *(void **)((char *)s + kAppIdRealtimeOff) = il2cpp_string_new(g_photon_realtime);
+        if (g_photon_chat[0])
+            *(void **)((char *)s + kAppIdChatOff) = il2cpp_string_new(g_photon_chat);
+        if (g_photon_voice[0])
+            *(void **)((char *)s + kAppIdVoiceOff) = il2cpp_string_new(g_photon_voice);
         *(unsigned char *)((char *)s + kUseNameServerOff) = 1;
         *(void **)((char *)s + kFixedRegionOff) = il2cpp_string_new("us");
         *(int *)((char *)s + kProtocolOff) = 0;  // ConnectionProtocol.Udp
@@ -622,8 +632,13 @@ static void *hk_PhotonAppSettings(void *thiz, void *method) {
         if (logged < 2) {
             logged++;
             LOGI("photon appsettings: RT=%s Voice=%s Chat=%s server=%s port=%d",
-                 g_photon_realtime, g_photon_voice, g_photon_chat,
+                 g_photon_realtime[0] ? g_photon_realtime : "(unset)",
+                 g_photon_voice[0] ? g_photon_voice : "(unset)",
+                 g_photon_chat[0] ? g_photon_chat : "(unset)",
                  g_photon_server[0] ? g_photon_server : "(cloud)", g_photon_port);
+            if (!g_photon_realtime[0])
+                LOGE("photon app ids are not configured -- set them in recflare.cfg, or "
+                     "multiplayer will try Rec Room's own (dead) Photon apps");
         }
     }
     return s;

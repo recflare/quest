@@ -136,7 +136,9 @@ Config is **baked into the APK at build time**: copy `recflare.cfg.example` to
 (package name, name-server host, Oculus App ID, Photon App IDs / server) into
 `libvrsupport.so` via a generated `config_generated.h`. The **Package Name** (default
 `net.recflare.RecFlare`) also drives the manifest rename in `prepare-project.sh`, so the
-sideloaded client coexists with the store app. Keys you omit use the compiled-in
+sideloaded client coexists with the store app. The Photon app ids and the Oculus App ID are
+per-deployment credentials with **no built-in defaults** — supply your own or the
+corresponding patch does nothing. Other keys you omit use the compiled-in
 defaults. The same file can optionally be pushed to
 `/sdcard/Android/data/<package>/files/recflare.cfg` to override at runtime without a
 rebuild.

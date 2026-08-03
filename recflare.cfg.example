@@ -26,18 +26,21 @@ RecNet NameServer Host = ns.recflare.net
 # value blank to disable the override entirely (the client keeps its built-in app id).
 # Note: this does NOT affect the OBB filename -- that is main.<versionCode>.<package>.obb,
 # driven by the package name and versionCode, not the App ID.
-Oculus App Id = 1232175103309633
+Oculus App Id =
 
 [Photon]
 
+# Photon App IDs from your own Photon dashboard. These are credentials, so there are no
+# built-in defaults -- leave one blank and the client keeps the value baked into the game
+# (which points at Rec Room's dead Photon apps, so multiplayer won't connect).
 # Photon Realtime App ID
-App Id Realtime = 8f322bdb-2b1f-4c27-a232-01436f43d14e
+App Id Realtime =
 
 # Photon Voice App ID
-App Id Voice = 6b4682e1-a1a9-4e04-b44a-6db0049a4df3
+App Id Voice =
 
 # Photon Chat App ID
-App Id Chat = 55fae86e-0459-4f97-bf6c-39c9341da6ef
+App Id Chat =
 
 # Custom Photon NameServer host (blank = Photon Cloud)
 Photon NameServer =
