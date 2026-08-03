@@ -28,9 +28,31 @@ KEYS = {
 
 TRUE_VALUES = {"true", "1", "yes", "on"}
 
+# Effective values when a key is absent from the cfg (must match recflare_hook.cpp).
+DEFAULTS = {
+    "recnet nameserver host": "ns.recflare.net",
+    "photon nameserver": "",
+}
+
+# The stock deployment's hosts. Pointing the client at someone else's RecNet while
+# leaving Photon on ours is always a half-finished edit, so refuse to bake it.
+STOCK_NAMESERVER = "ns.recflare.net"
+STOCK_PHOTON = "photon.recflare.net"
+
 
 def c_string(val: str) -> str:
     return '"' + val.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def check_hosts(values: dict):
+    ns = values.get("recnet nameserver host", DEFAULTS["recnet nameserver host"])
+    photon = values.get("photon nameserver", DEFAULTS["photon nameserver"])
+    if ns.lower() != STOCK_NAMESERVER and photon.lower() == STOCK_PHOTON:
+        sys.exit(
+            f"gen-config: mismatched servers -- RecNet NameServer Host is "
+            f"'{ns}' but Photon NameServer is still '{photon}'.\n"
+            f"  Point Photon at the matching deployment, or blank it for Photon Cloud."
+        )
 
 
 def main():
@@ -39,6 +61,7 @@ def main():
     cfg, out = sys.argv[1], sys.argv[2]
 
     defines = []
+    values = {}
     for raw in open(cfg, encoding="utf-8"):
         line = raw.split("#", 1)[0]
         if "=" not in line:
@@ -59,6 +82,9 @@ def main():
                 defines.append(f"#define {macro} {1 if val.lower() in TRUE_VALUES else 0}")
         else:
             defines.append(f"#define {macro} {c_string(val)}")
+        values[key] = val
+
+    check_hosts(values)
 
     with open(out, "w", encoding="utf-8") as f:
         f.write(f"// generated from {cfg} -- do not edit\n")
