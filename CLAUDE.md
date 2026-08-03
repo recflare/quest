@@ -11,9 +11,11 @@ Everything lives in one file, `src/recflare_hook.cpp`.
 ## Ground rules
 
 - **Work on `working-20230302`.** `master`'s commits past `4f0c7e7` are an abandoned line of
-  work (OpenXR swap, by-name runtime resolution). Its `recflare_hook.cpp` *looks* like a
-  finished rebase and its RVAs happen to be right, but the surrounding approach was rejected.
-  Treat it as reference-only.
+  work. Its `recflare_hook.cpp` *looks* like a finished rebase and its RVAs happen to be
+  right, but the surrounding approach was rejected. Treat it as reference-only — though read
+  it before dismissing it: `openxr-swap.sh` came from there and was believed broken only
+  because the cert-pinning quit (gotcha 3) made a silent shutdown look like an XR failure.
+  Port deliberately; don't cherry-pick the branch.
 - **Do not patch Oculus platform authentication.** No entitlement bypass, no fake logged-in
   user id or user-proof nonce, no `graph.oculus.com/me` stub. Real Meta auth is used. The only
   Oculus-side hook that stays is the `get_AppID` / `get_MobileAppID` override, which is
@@ -30,6 +32,15 @@ export ANDROID_NDK=~/x/ndk/android-ndk-r27c
 scripts/build.sh <pristine-store.apk>      # -> build/out.apk, ~30s
 adb install -r build/out.apk
 ```
+
+For a Meta store upload the three rejections are handled by `prepare-project.sh` env vars —
+`OPENXR=1` (default; drops `libvrapi.so`), `TARGET_SDK=32` (default), and
+`VERSION_CODE=<higher than the last upload>`. **`sdkInfo` and `versionInfo` live in
+`apktool.yml`, not the decoded manifest** — apktool strips and re-emits them, so that file is
+the only place they can be set. Bumping `versionCode` invalidates the OBB, whose name Unity
+rebuilds at runtime as `main.<versionCode>.<package>.obb`; copy the OBB to the new name
+rather than renaming, so the previous build stays bootable. See README → Building for the
+Meta store.
 
 `build.sh` chains `prepare-project.sh` (apktool decode + package rename + LAUNCHER),
 `build-hook.sh` (bake `recflare.cfg` → `config_generated.h`, compile, LIEF-inject `DT_NEEDED`)

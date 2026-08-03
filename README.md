@@ -200,6 +200,58 @@ scripts/build.sh /path/to/RecRoom-store.apk
 # -> build/out.apk  (config baked in)
 ```
 
+### Building for the Meta store
+
+Meta's uploader rejects the raw sideload build three ways; `prepare-project.sh` handles all
+of them:
+
+| Rejection | Fix | Default |
+| --- | --- | --- |
+| "The VRAPI library is not supported for applications created after 06-19-2024" | `OPENXR=1` → [`openxr-swap.sh`](scripts/openxr-swap.sh) | on |
+| "Android Target SDK version is 31, but should be 32 or greater" | `TARGET_SDK=32` | on |
+| a versionCode already uploaded | `VERSION_CODE=<higher>` | keeps the APK's |
+
+```sh
+OPENXR=1 TARGET_SDK=32 VERSION_CODE=2168576 VERSION_NAME=2168575.1 \
+  scripts/build.sh RecRoom-store.apk
+```
+
+`OPENXR=0` keeps the original VrApi stack (fine for sideloading, rejected by Meta).
+`versionName` is free-form; `versionCode` is an **integer**, so a value like `2168575.1` can
+only be the name.
+
+> ⚠️ **Bumping `versionCode` invalidates the OBB.** Unity rebuilds
+> `main.<versionCode>.<package>.obb` at runtime, so a `2168576` APK looks for a `2168576`
+> OBB and boots with no assets otherwise. Rename (or copy — copying leaves the previous
+> build bootable as a fallback) the OBB to match, both on-device and for the file you upload
+> to Meta.
+
+`sdkInfo` and `versionInfo` live in **`apktool.yml`**, not the decoded manifest — apktool
+strips `<uses-sdk>` and the version attributes and re-emits them at build time, so that file
+is the only place they can be set.
+
+### The OpenXR swap
+
+The game ships Unity's Oculus XR Plugin 1.12.1, whose `libOVRPlugin.so` is the **VrApi**
+build of OVRPlugin 1.66.0 and links `libvrapi.so`. `com.unity.xr.oculus` 3.0.2 ships the
+*same* OVRPlugin build compiled against **OpenXR**, linking `libopenxr_loader.so` instead,
+and exporting a strict superset of the VrApi build's `ovrp_*` symbols (477 vs 469, none
+dropped) — so `libOculusXRPlugin.so` and the game's baked-in `OVRPlugin.cs` P/Invokes keep
+resolving against it. That makes it a drop-in swap rather than a port:
+
+```
+libOVRPlugin.so (vrapi) -> libOVRPlugin.so (openxr)
+libvrapi.so             -> deleted
+                        +  libopenxr_loader.so
+manifest                +  IMMERSIVE_HMD category, <queries> for com.oculus.systemdriver
+```
+
+`libOculusXRPlugin.so` is deliberately **not** swapped: 3.0.2's copy targets Unity 2021.2+'s
+XR SDK interface, and this game is 2020.3.33f1 with `Unity.XR.Oculus.dll` already compiled
+into `libil2cpp.so` against the 1.12.1 API. The script pins SHA-256s for both swapped-in
+binaries and refuses to run if the game's OVRPlugin version isn't the one it was verified
+against.
+
 `build.sh` chains three steps you can also run individually:
 
 ```sh
@@ -260,7 +312,8 @@ challenge page from your app's JSON.
 | `src/recflare_hook.cpp` | all the hooks + config loader |
 | `src/And64InlineHook.*` | vendored arm64 inline hooker (MIT, © Rprop) |
 | `scripts/build.sh` | one-shot: store APK → signed patched APK |
-| `scripts/prepare-project.sh` | apktool decode + package rename + LAUNCHER category |
+| `scripts/prepare-project.sh` | apktool decode + package rename + LAUNCHER + SDK/version overrides |
+| `scripts/openxr-swap.sh` | VrApi → OpenXR lib swap, so Meta's uploader accepts the binary |
 | `scripts/build-hook.sh` | bake config + compile libvrsupport.so + inject into libmain.so |
 | `scripts/gen-config.py` | recflare.cfg → `config_generated.h` (baked at build time) |
 | `scripts/cfg-get.py` | read one recflare.cfg key (used by the shell scripts) |

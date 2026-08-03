@@ -16,7 +16,7 @@
 #   TARGET_SDK   targetSdkVersion to force   (default: 32)
 #   VERSION_NAME versionName to force        (default: keep the APK's)
 #   VERSION_CODE versionCode to force        (default: keep the APK's -- see the warning below)
-#   OPENXR       1 to swap VrApi -> OpenXR   (default: 0; see openxr-swap.sh)
+#   OPENXR       1 to swap VrApi -> OpenXR   (default: 1; see openxr-swap.sh)
 #   DEBUGGABLE   1 to set android:debuggable (default: 0)
 set -euo pipefail
 
@@ -40,9 +40,9 @@ TARGET_SDK="${TARGET_SDK:-32}"
 # the integer the store orders uploads by. Both default to whatever the store APK carried.
 VERSION_NAME="${VERSION_NAME:-}"
 VERSION_CODE="${VERSION_CODE:-}"
-# Meta also rejects any binary containing libvrapi.so. The swap is off by default because
-# it changes the rendering backend of a shipped game -- opt in, and verify on-device.
-OPENXR="${OPENXR:-0}"
+# Meta also rejects any binary containing libvrapi.so. Verified on-device 2026-08-02, so
+# it is on by default; OPENXR=0 builds the original VrApi stack (which Meta will reject).
+OPENXR="${OPENXR:-1}"
 DEBUGGABLE="${DEBUGGABLE:-0}"
 
 [ -f "$APK" ]                || { echo "APK not found: $APK"; exit 1; }
