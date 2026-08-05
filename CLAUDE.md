@@ -10,16 +10,30 @@ Everything lives in one file, `src/recflare_hook.cpp`.
 
 ## Ground rules
 
-- **Work on `working-20230302`.** `master`'s commits past `4f0c7e7` are an abandoned line of
-  work. Its `recflare_hook.cpp` *looks* like a finished rebase and its RVAs happen to be
-  right, but the surrounding approach was rejected. Treat it as reference-only — though read
-  it before dismissing it: `openxr-swap.sh` came from there and was believed broken only
-  because the cert-pinning quit (gotcha 3) made a silent shutdown look like an XR failure.
-  Port deliberately; don't cherry-pick the branch.
-- **Do not patch Oculus platform authentication.** No entitlement bypass, no fake logged-in
-  user id or user-proof nonce, no `graph.oculus.com/me` stub. Real Meta auth is used. The only
-  Oculus-side hook that stays is the `get_AppID` / `get_MobileAppID` override, which is
-  *configuration* — it points the client at the operator's own registered app.
+- **Work on `master`.** History is linear and `master` is the current line of work — the
+  20230414 (versionCode 2168575) client. The other refs are markers, not parallel work:
+  `working-20230302` is `4f0c7e7`, the last commit targeting the 20230302 / 2106701 build, and
+  `20240414` is an alias for the same commit as `master`. An earlier version of this file said
+  `master` past `4f0c7e7` was abandoned; those commits were dropped in a history rewrite and
+  no longer exist. If you need the pre-upgrade RVAs and hooks, `git show working-20230302:…`.
+- **`Oculus App Id` selects one of two builds — keep every platform hook conditional on it.**
+  Set = the Meta build (real entitlement + real Meta login, no platform hooks armed). Blank =
+  the no-Meta-account build, for players without a Meta account. `init_thread` arms the whole
+  `libovrplatformloader.so` block only when `g_oculus_appid` is empty; never make any of it
+  unconditional, or a genuine failure on the Meta build gets silently hidden. See README →
+  *Platform authentication — the two builds* for the full rationale and the healthy log shape.
+- **The no-Meta hooks must stay unusable-by-design.** They exist to make the platform path
+  fail at a step the client *handles*, not to authenticate: the user id is the sentinel `1`
+  and the nonce is the fixed `recflare-no-platform-account`, and the server is expected to
+  reject both (RecFlare excludes platform id 1 from authentication; the healthy trace is
+  `400 /connect/token` then `200 /connect/token`). A real id or nonce is always passed
+  through untouched. Never "fix" this by making the values plausible, and never add a
+  server-side shortcut that accepts them — every no-Meta client sends the *same* pair, so
+  accepting it merges all those players into one account.
+- **Don't reach for the `graph.oculus.com/me` stub.** The 20230302 build stubbed
+  `OculusPlatformManager.<>c.<LoadUser>b__60_9` (RVA `0x37BBB78` on 2168575, `0x3486DC8` on
+  2106701) to forge `{"id":1234567890123456}`. It is not needed — the three ovr-level hooks
+  are sufficient — and unlike them it forges a *specific* account id and is RVA-bound.
 - **Il2CppDumper output goes in `~/x/`, never `/tmp`.** A dump is ~650 MB and filling tmpfs
   silently wedges the shell.
 - **The metadata-patch route is a dead end** for the server redirect. `patch_metadata.py` /

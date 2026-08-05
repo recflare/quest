@@ -25,11 +25,57 @@ at the RVAs listed below.
 | Image signing | `GDHOAGNFOBD.IMKOEDHDCIB(byte[], byte[])` | accept unsigned images, so a self-hosted server's images load (narrower than the PC `ImageSigningPatch`) |
 | Request/response logging | `SendRequest` + `HTTPRequest.CallCallback()` | log every URL, status, body and exception (dev aid; see **HTTP tracing**) |
 | Anti-cheat / quit tracing | `IBPKDJLFBHM.FNODNAHADDD`, `SessionManager.FatalApplicationQuit` / `TryApplicationQuit` | log-only: name the detection or reason behind a quit (dev aid) |
+| Platform-account bypass (conditional) | `ovr_Message_IsError`, `ovr_GetLoggedInUserID`, `ovr_User_GetID`, `ovr_Message_GetUserProof`, `ovr_UserProof_GetNonce` (exported by `libovrplatformloader.so`) | steer the client to its own username/password login — **only** when no Oculus App ID is configured, see below |
 
-Platform authentication is **not** patched: the client runs Meta's real entitlement and
-login flow against the Oculus app id you configure below. (The 20230302 build of this hook
-faked it — entitlement, logged-in user id, user-proof nonce, and the `graph.oculus.com/me`
-response. Those hooks are gone; they would corrupt genuine platform responses.)
+### Platform authentication — the two builds
+
+`Oculus App Id` selects which of two builds you are making. Everything in this section is
+armed or disarmed by that one key.
+
+**App ID configured — the Meta build.** The client initialises the platform against your own
+registered Meta app, and Meta's real entitlement and login flow runs end to end. None of the
+hooks below are armed; a genuine entitlement or login failure stays visible.
+
+**App ID blank — the no-Meta-account build.** For players who want to play without a Meta
+account. The client falls back to *Rec Room's* app id (`2173678582678296`), which doesn't
+match your package, so Meta refuses everything:
+
+```
+User is not entitled for appid 2173678582678296 (PackageNotInLibrary)
+```
+
+Left alone that is fatal twice over — the entitlement check fails closed ("You do not have
+permission to play this game"), and if you only fix that, `ovr_GetLoggedInUserID` returns 0,
+the client tries `graph.oculus.com/v1.20/me/sdk_accounts`, gets `190 Invalid OAuth 2.0 Access
+Token`, logs "An unknown error occurred. Request failed." and then **hangs on "Connecting to
+server…" forever** with no exception and no quit. So three things are needed together:
+
+| Hook | Without it |
+| --- | --- |
+| entitlement message → not-an-error | "You do not have permission to play this game" |
+| `GetLoggedInUserID` / `User_GetID` → `1` when the real call says 0 | silent hang on "Connecting to server…" |
+| user-proof message → not-an-error, with a placeholder nonce | "GetPlatformIdProof failed: Failed to get Oculus Login" at the login screen |
+
+Together they get the client to its own username/password screen. **None of this
+authenticates anything.** The user id is the sentinel `1` and the nonce is the fixed string
+`recflare-no-platform-account`; neither can be verified against Meta by anyone. The server is
+expected to *reject* them — that rejection is what makes the client fall through to
+credentials. A healthy no-Meta login looks like this:
+
+```
+[http<-] 400 https://auth.recflare.net/connect/token   ← platform id 1 refused
+[http<-] 200 https://auth.recflare.net/connect/token   ← username/password accepted
+```
+
+> **Server-side requirement:** exclude platform id `1` from platform authentication. Every
+> no-Meta client sends the same id and the same nonce, so a server that *accepts* them would
+> log every one of those players into a single shared account.
+
+A real id or a real nonce is always passed through untouched, so these hooks are inert the
+moment a genuine Meta session exists. They also hook exported symbols rather than RVAs, so
+they survive a game-build rebase untouched — unlike the 20230302 build's `graph.oculus.com/me`
+response stub (`<LoadUser>b__60_9`, RVA `0x37BBB78` on 2168575), which is **not** used here:
+it forges a specific account id rather than an unusable one, and proved unnecessary.
 
 ### Certificate validation
 

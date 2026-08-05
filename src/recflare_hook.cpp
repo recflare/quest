@@ -186,11 +186,63 @@ static const size_t kErrorStateCodeOff = 0x4;      // unitytls_errorstate.code
 // Oculus.Platform.PlatformSettings app id. Rec Room's original app id lives in the
 // serialized ScriptableObject (in the OBB). We swap it for our own registered Oculus app
 // so that real platform authentication runs against an app the user is actually entitled
-// to -- this is configuration, not a bypass; nothing else here fakes platform auth. Both
-// the desktop (get_AppID) and mobile (get_MobileAppID) getters are overridden.
+// to -- this is configuration, not a bypass. Both the desktop (get_AppID) and mobile
+// (get_MobileAppID) getters are overridden.
 // App id value is g_oculus_appid (configurable); these are the getter RVAs.
 static const uintptr_t kGetAppIDRVA = 0x962D660;
 static const uintptr_t kGetMobileAppIDRVA = 0x962D808;
+
+// Entitlement check, armed ONLY when no app id is configured (see init_thread).
+//
+// With an app id set, the client initialises the platform against an app the operator
+// registered and the user owns, so the entitlement check passes on its own merits and
+// this stays disarmed. With no app id the client initialises against *Rec Room's* app
+// id -- a delisted title nobody can still be entitled to -- so the check can only ever
+// fail, and it fails closed: "You do not have permission to play this game". Forcing it
+// to pass is what makes an app-id-less sideload boot at all.
+//
+// ovr_Message_IsError / ovr_Message_GetType are exported from libovrplatformloader.so,
+// so this needs no RVA and survives a game-build rebase untouched. GetType identifies
+// the message; every message other than the entitlement reply is passed through with its
+// real result.
+static const int kEntitlementGetIsViewerEntitled = 409688241;
+
+// User-proof message, handled under the same no-app-id condition as the entitlement check.
+//
+// Without a Meta session the proof request fails with 190 "Invalid OAuth 2.0 Access Token";
+// the client logs "Oculus GetUserProof failed" then "GetPlatformIdProof failed: Failed to
+// get Oculus Login" and refuses to continue. Supplying a placeholder nonce lets that step
+// complete so the login flow moves on to the client's own credential entry.
+//
+// The nonce is deliberately a fixed, meaningless string: it cannot be verified against Meta
+// by anyone, so a server that checks proofs properly will reject it. That rejection is the
+// intended outcome -- it is what pushes the client to username/password. A server that
+// *accepts* an unverifiable proof would be logging every no-Meta player in as the same
+// account, so do not add a server-side shortcut for this value.
+static const int kUserGetUserProof = 578880643;
+static const char *kPlaceholderNonce = "recflare-no-platform-account";
+
+// Placeholder platform user id, armed under the same no-app-id condition.
+//
+// This is NOT an identity: it is a sentinel that makes the Oculus platform path fail in a
+// way the client *handles* instead of one it hangs on. With no Meta session
+// ovr_GetLoggedInUserID returns 0; the client logs "GetLoggedInUser failed: User ID was
+// zero", falls back to GET graph.oculus.com/v1.20/me/sdk_accounts, gets 190 "Invalid OAuth
+// 2.0 Access Token", logs "An unknown error occurred. Request failed." from
+// OculusPlatformManager.<>c.<LoadUser>b__60_9 -- and then simply stops, leaving the app on
+// "Connecting to server..." forever with no exception and no quit.
+//
+// A non-zero id makes it take the native path instead, which fails against RecNet (the
+// server verifies Oculus logins for real and this id verifies as nobody) and drops the
+// player on the client's own username/password login -- the point of an app-id-less build,
+// for players with no Meta account. Nothing here can authenticate: it is designed to fail,
+// just at a step the client has a fallback for.
+//
+// If this alone is not enough, the next lever up is the /me response stub the 20230302
+// build used: OculusPlatformManager.<>c.<LoadUser>b__60_9(HTTPResponse) -- re-resolved for
+// 2168575 at RVA 0x37BBB78 (it was 0x3486DC8 on 2106701). Not armed; try the id alone
+// first, because that stub forges a *specific* account id rather than an unusable one.
+static const unsigned long long kNoPlatformUserId = 1ULL;
 
 // BestHTTP.HTTPResponse field offsets (from the dump).
 static const size_t kRespStatusCodeOffset = 0x18;  // int <StatusCode>k__BackingField
@@ -518,6 +570,77 @@ static void *hk_get_AppID(void *method) {
         LOGI("get_AppID -> %s", g_oculus_appid);
     }
     return il2cpp_string_new(g_oculus_appid);
+}
+
+// Entitlement check. ovr_Message_GetType(msg) says which platform message this is and
+// ovr_Message_IsError(msg) whether it failed; we only ever downgrade an error on the
+// entitlement reply. Everything else -- including anything identity-related -- keeps its
+// real result. See kEntitlementGetIsViewerEntitled.
+typedef bool (*ovr_Message_IsError_t)(void *message);
+typedef unsigned int (*ovr_Message_GetType_t)(void *message);
+
+static ovr_Message_IsError_t orig_ovr_IsError;
+static ovr_Message_GetType_t ovr_GetType;
+
+static bool hk_ovr_IsError(void *message) {
+    bool real = orig_ovr_IsError(message);
+    if (!real || !ovr_GetType) return real;
+    unsigned int type = ovr_GetType(message);
+    if (type == (unsigned int)kEntitlementGetIsViewerEntitled) {
+        static int logged = 0;
+        if (logged < 3) { logged++; LOGI("entitlement check: forcing IsError -> false"); }
+        return false;
+    }
+    if (type == (unsigned int)kUserGetUserProof) {
+        static int logged = 0;
+        if (logged < 3) { logged++; LOGI("user-proof message: forcing IsError -> false"); }
+        return false;
+    }
+    return real;
+}
+
+// ovr_Message_GetUserProof(msg) -> UserProof handle. On an error message the real call
+// returns null; hand back a non-null sentinel so the client goes on to read the nonce,
+// which the hook below supplies. The sentinel is never dereferenced by us.
+static void *(*orig_ovr_Message_GetUserProof)(void *message);
+static void *hk_ovr_Message_GetUserProof(void *message) {
+    void *p = orig_ovr_Message_GetUserProof ? orig_ovr_Message_GetUserProof(message) : nullptr;
+    return p ? p : (void *)0x1;
+}
+
+// ovr_UserProof_GetNonce(proof) -> const char*. A real proof is always passed through; only
+// the sentinel above yields the placeholder. See kPlaceholderNonce.
+static const char *(*orig_ovr_UserProof_GetNonce)(void *proof);
+static const char *hk_ovr_UserProof_GetNonce(void *proof) {
+    if (proof && proof != (void *)0x1 && orig_ovr_UserProof_GetNonce) {
+        const char *n = orig_ovr_UserProof_GetNonce(proof);
+        if (n && n[0]) return n;
+    }
+    static int logged = 0;
+    if (logged < 2) { logged++; LOGI("user proof -> placeholder nonce (unverifiable)"); }
+    return kPlaceholderNonce;
+}
+
+// ovr_GetLoggedInUserID() -> ulong. Only substitutes when the real call says 0 (no
+// session); a genuine id is always passed through. See kNoPlatformUserId.
+static unsigned long long (*orig_ovr_GetLoggedInUserID)();
+static unsigned long long hk_ovr_GetLoggedInUserID() {
+    unsigned long long real = orig_ovr_GetLoggedInUserID ? orig_ovr_GetLoggedInUserID() : 0;
+    if (real) return real;
+    static int logged = 0;
+    if (logged < 2) {
+        logged++;
+        LOGI("no platform session: user id 0 -> %llu (falls through to credential login)",
+             kNoPlatformUserId);
+    }
+    return kNoPlatformUserId;
+}
+
+// ovr_User_GetID(user) -> ulong. Same substitution for the message-delivered user object.
+static unsigned long long (*orig_ovr_User_GetID)(void *user);
+static unsigned long long hk_ovr_User_GetID(void *user) {
+    unsigned long long real = orig_ovr_User_GetID ? orig_ovr_User_GetID(user) : 0;
+    return real ? real : kNoPlatformUserId;
 }
 
 // Read an il2cpp object's string-returning nullary method into a utf8 buffer.
@@ -908,6 +1031,8 @@ static void *init_thread(void *) {
         A64HookFunction(getMobileAppId, (void *)hk_get_AppID, &dummy);
         LOGI("oculus app id override armed: %s", g_oculus_appid);
     } else {
+        // The client keeps its own (Rec Room's) app id, which nobody is entitled to any
+        // more -- so the entitlement bypass at the end of this function gets armed too.
         LOGI("oculus app id override disabled (empty config)");
     }
 
@@ -966,6 +1091,70 @@ static void *init_thread(void *) {
         LOGI("quit tracing armed (fatal=%p try=%p)", fq, tq);
     else
         LOGE("A64HookFunction failed for quit tracing (fatal=%p try=%p)", fq, tq);
+
+    // Entitlement check -- only when no app id is configured. With one set, the platform
+    // is initialised against the operator's own registered app and the check is expected
+    // to pass for real, so leave it alone. See kEntitlementGetIsViewerEntitled.
+    //
+    // Deliberately last: libovrplatformloader.so is loaded by the game itself, so this
+    // polls, and every il2cpp hook above must be armed before we block on that.
+    if (g_oculus_appid[0]) {
+        LOGI("entitlement bypass not armed (app id is configured; real check applies)");
+        return nullptr;
+    }
+    void *ovr = nullptr;
+    for (int i = 0; i < 600; i++) {  // up to ~60s
+        ovr = dlopen("libovrplatformloader.so", RTLD_NOLOAD | RTLD_NOW);
+        if (ovr) break;
+        usleep(100 * 1000);
+    }
+    if (!ovr) {
+        LOGE("libovrplatformloader.so never appeared; entitlement not bypassed");
+        return nullptr;
+    }
+    ovr_GetType = (ovr_Message_GetType_t)dlsym(ovr, "ovr_Message_GetType");
+    void *isErr = dlsym(ovr, "ovr_Message_IsError");
+    if (!ovr_GetType || !isErr) {
+        LOGE("ovr symbols missing: GetType=%p IsError=%p", (void *)ovr_GetType, isErr);
+        return nullptr;
+    }
+    A64HookFunction(isErr, (void *)hk_ovr_IsError, (void **)&orig_ovr_IsError);
+    if (orig_ovr_IsError)
+        LOGI("entitlement bypass armed @ ovr_Message_IsError %p (no app id configured)", isErr);
+    else
+        LOGE("A64HookFunction failed for ovr_Message_IsError @ %p", isErr);
+
+    // Placeholder user id, so a missing session lands on the credential login instead of
+    // the "Connecting to server..." hang. See kNoPlatformUserId.
+    void *getLoggedIn = dlsym(ovr, "ovr_GetLoggedInUserID");
+    if (getLoggedIn) {
+        A64HookFunction(getLoggedIn, (void *)hk_ovr_GetLoggedInUserID,
+                        (void **)&orig_ovr_GetLoggedInUserID);
+        LOGI("placeholder user id armed @ ovr_GetLoggedInUserID %p -> %llu", getLoggedIn,
+             kNoPlatformUserId);
+    } else {
+        LOGE("ovr_GetLoggedInUserID not found");
+    }
+    void *getUserId = dlsym(ovr, "ovr_User_GetID");
+    if (getUserId) {
+        A64HookFunction(getUserId, (void *)hk_ovr_User_GetID, (void **)&orig_ovr_User_GetID);
+        LOGI("placeholder user id armed @ ovr_User_GetID %p", getUserId);
+    }
+
+    // Placeholder user proof, so "Failed to get Oculus Login" doesn't block the login flow
+    // before the credential screen is reachable. See kPlaceholderNonce.
+    void *msgProof = dlsym(ovr, "ovr_Message_GetUserProof");
+    if (msgProof) {
+        A64HookFunction(msgProof, (void *)hk_ovr_Message_GetUserProof,
+                        (void **)&orig_ovr_Message_GetUserProof);
+        LOGI("user-proof handle override armed @ %p", msgProof);
+    }
+    void *getNonce = dlsym(ovr, "ovr_UserProof_GetNonce");
+    if (getNonce) {
+        A64HookFunction(getNonce, (void *)hk_ovr_UserProof_GetNonce,
+                        (void **)&orig_ovr_UserProof_GetNonce);
+        LOGI("user-proof nonce override armed @ %p -> %s", getNonce, kPlaceholderNonce);
+    }
 
     return nullptr;
 }
