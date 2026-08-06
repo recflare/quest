@@ -36,7 +36,7 @@ RecNet NameServer Host = ns.recflare.net
 #            Server-side: exclude platform id 1 from platform authentication. Every no-Meta
 #            client sends the same id, so accepting it merges them into one account.
 #
-# See README -> "Platform authentication - the two builds".
+# See README -> "Oculus App Id - which build you get" (rationale in CLAUDE.md).
 #
 # Note: this does NOT affect the OBB filename -- that is main.<versionCode>.<package>.obb,
 # driven by the package name and versionCode, not the App ID.
