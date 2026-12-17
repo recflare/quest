@@ -89,7 +89,7 @@ Four `[Advanced]` keys, same names as the PC plugin, so a PC config can be reuse
 One command turns a pristine store APK into a signed, distributable patched APK:
 
 ```sh
-export ANDROID_NDK=~/x/ndk/android-ndk-r27c
+export ANDROID_NDK=tools/android-ndk-r27c   # the default; set only if it lives elsewhere
 cp recflare.cfg.example recflare.cfg     # then edit your server / app ids
 scripts/build.sh /path/to/RecRoom-store.apk
 # -> build/out.apk  (config baked in)

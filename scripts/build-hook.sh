@@ -7,7 +7,7 @@
 # Usage:  build-hook.sh [project-dir]
 #
 # Env:
-#   ANDROID_NDK   NDK root       (default: ~/x/ndk/android-ndk-r27c)
+#   ANDROID_NDK   NDK root       (default: <repo>/tools/android-ndk-r27c)
 #   PROJECT       project dir    (default: <repo>/build/project)
 #   CONFIG        recflare.cfg to bake in  (default: <repo>/recflare.cfg if present)
 set -euo pipefail
@@ -16,7 +16,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 SRC="$REPO/src"
 
-ANDROID_NDK="${ANDROID_NDK:-$HOME/x/ndk/android-ndk-r27c}"
+ANDROID_NDK="${ANDROID_NDK:-$REPO/tools/android-ndk-r27c}"
 PROJECT="${1:-${PROJECT:-$REPO/build/project}}"
 CONFIG="${CONFIG:-$REPO/recflare.cfg}"
 ABI="$PROJECT/lib/arm64-v8a"

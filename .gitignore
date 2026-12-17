@@ -34,3 +34,4 @@ recflare.cfg
 *.log
 scratchpad/
 __pycache__/
+/recflare-keystore

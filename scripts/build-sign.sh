@@ -10,7 +10,10 @@
 # Usage:  build-sign.sh
 #
 # Env:
-#   TOOLS      dir with apktool.jar, zipalign, lib/apksigner.jar, debug.keystore
+#   TOOLS      dir with apktool.jar, zipalign, lib/apksigner.jar
+#   KEYSTORE   signing keystore      (default: <repo>/recflare-keystore, else $TOOLS/debug.keystore)
+#   KS_ALIAS   key alias             (default: recflare)
+#   KS_PASS    keystore/key password (default: android)
 #   PROJECT    prepared project dir  (default: <repo>/build/project)
 #   OUT        output apk path       (default: <repo>/build/out.apk)
 #   CONFIG     recflare.cfg          (default: <repo>/recflare.cfg; for the OBB name)
@@ -23,6 +26,13 @@ TOOLS="${TOOLS:-$REPO/tools}"
 PROJECT="${PROJECT:-$REPO/build/project}"
 OUT="${OUT:-$REPO/build/out.apk}"
 CONFIG="${CONFIG:-$REPO/recflare.cfg}"
+if [ -z "${KEYSTORE:-}" ]; then
+  if [ -f "$REPO/recflare-keystore" ]; then KEYSTORE="$REPO/recflare-keystore"; else KEYSTORE="$TOOLS/debug.keystore"; fi
+fi
+KS_ALIAS="${KS_ALIAS:-recflare}"
+KS_PASS="${KS_PASS:-android}"
+# Never fall back to generating a key: Meta only accepts updates signed with the original one.
+[ -f "$KEYSTORE" ] || { echo "keystore not found: $KEYSTORE"; exit 1; }
 
 VC="$(awk -F': *' '/^ *versionCode:/{print $2}' "$PROJECT/apktool.yml")"
 [ -n "$VC" ] || { echo "could not read versionCode from $PROJECT/apktool.yml"; exit 1; }
@@ -47,11 +57,11 @@ zip -dq "$REBUILT" resources.arsc
 echo ">> [3/4] zipalign (4-byte, page-align .so)"
 "$TOOLS/zipalign" -p -f 4 "$REBUILT" "$ALIGNED"
 
-echo ">> [4/4] apksigner (v2+v3) with tools/debug.keystore"
+echo ">> [4/4] apksigner (v2+v3) with $KEYSTORE"
 mkdir -p "$(dirname "$OUT")"
 java -jar "$TOOLS/lib/apksigner.jar" sign \
-  --ks "$TOOLS/debug.keystore" --ks-key-alias recflare \
-  --ks-pass pass:android --key-pass pass:android \
+  --ks "$KEYSTORE" --ks-key-alias "$KS_ALIAS" \
+  --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
   --out "$OUT" "$ALIGNED"
 java -jar "$TOOLS/lib/apksigner.jar" verify --print-certs "$OUT" >/dev/null && echo "   signature OK"
 

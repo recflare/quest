@@ -35,7 +35,7 @@ Everything lives in one file, `src/recflare_hook.cpp`.
   `OculusPlatformManager.<>c.<LoadUser>b__60_9` (RVA `0x37BBB78` on 2168575, `0x3486DC8` on
   2106701) to forge `{"id":1234567890123456}`. It is not needed — the three ovr-level hooks
   are sufficient — and unlike them it forges a *specific* account id and is RVA-bound.
-- **Il2CppDumper output goes in `~/x/`, never `/tmp`.** A dump is ~650 MB and filling tmpfs
+- **Il2CppDumper output goes in `dump/` (gitignored), never `/tmp`.** A dump is ~650 MB and filling tmpfs
   silently wedges the shell.
 - **The metadata-patch route is a dead end** for the server redirect. `patch_metadata.py` /
   `list_literals.py` are kept for reference only; hook, don't rewrite `global-metadata.dat`.
@@ -170,7 +170,7 @@ verified against.
 ## Build
 
 ```sh
-export ANDROID_NDK=~/x/ndk/android-ndk-r27c
+export ANDROID_NDK=tools/android-ndk-r27c   # the default; set only if it lives elsewhere
 scripts/build.sh <pristine-store.apk>      # -> build/out.apk, ~30s
 adb install -r build/out.apk
 ```
@@ -224,7 +224,7 @@ Assembly-CSharp names are re-randomised **every build**, so never trust a name �
    `GPFPFDBGCEK.AMOHMPKKGHL` → `LEALBOODIEE.GBNKOFMAJPA` → `HPEENKELKDJ.MGKINLFMJLB`). This
    turns a blind search of a 100 MB `dump.cs` into one grep — and it reveals when a target has
    been *removed* rather than renamed.
-2. **Dump:** `DOTNET_ROLL_FORWARD=Major dotnet Il2CppDumper.dll libil2cpp.so global-metadata.dat ~/x/rfdump<build>`.
+2. **Dump:** `DOTNET_ROLL_FORWARD=Major dotnet Il2CppDumper.dll libil2cpp.so global-metadata.dat dump/<build>`.
    The metadata must match the `.so` or every RVA is wrong.
 3. **Re-resolve each target** by the signature in its header comment (table below).
 4. **Verify the prologue** before building — `llvm-objdump -d --start-address=0x… libil2cpp.so`
